@@ -89,21 +89,54 @@ const contentEl = ref<HTMLElement | null>(null);
 /** 当前 hover 到的规则条目 key，用于只在被截断时按条目显示 tooltip */
 const hoveredKey = ref("");
 
-/** 判断规则 URL 是否已被截断（超出省略） */
-function isUrlTruncated(e: MouseEvent): boolean {
-  const urlEl = (e.currentTarget as HTMLElement).querySelector<HTMLElement>(".rule-nav__url");
-  return urlEl ? urlEl.scrollWidth > urlEl.clientWidth : false;
+/** URL 展示被截断的规则 key 集合（侧边栏 + 收起卡共用一套检测） */
+const truncatedKeys = ref<Set<string>>(new Set());
+
+/** 监听容器尺寸变化（窗口缩放）重测 URL 截断 */
+let resizeObserver: ResizeObserver | null = null;
+
+/** 判断元素内的 URL 文本是否超出裁切窗口宽度。
+ *  文本在 .url-clip__window 里被裁切，窗口宽即容器内容区（已扣除截断态的省略号留白），
+ *  所以直接与窗口 clientWidth 比较，不需要再手动扣 padding。 */
+function isUrlTruncated(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const txt = el.querySelector<HTMLElement>(".url-clip__text");
+  const win = el.querySelector<HTMLElement>(".url-clip__window");
+  if (!txt || !win) return false;
+  return txt.getBoundingClientRect().width > win.clientWidth;
+}
+
+/** 重新测量所有 URL 展示的截断状态（规则列表、窗口尺寸变化后调用） */
+function remeasureTruncated() {
+  const next = new Set<string>();
+  for (const el of document.querySelectorAll<HTMLElement>(".url-clip")) {
+    if (isUrlTruncated(el)) next.add(el.dataset.key ?? "");
+  }
+  truncatedKeys.value = next;
 }
 
 /** 悬浮整个规则条目：URL 截断时记录该条目 key 以显示 tooltip */
 function onNavItemEnter(rule: RuleVM, e: MouseEvent) {
-  if (isUrlTruncated(e)) {
+  if (isUrlTruncated((e.currentTarget as HTMLElement).querySelector<HTMLElement>(".url-clip"))) {
     hoveredKey.value = rule._key;
   }
 }
 
 function onNavItemLeave() {
   hoveredKey.value = "";
+}
+
+/** 渲染完成后重新测量截断状态。
+ *  监听规则列表与侧边栏显隐（不监听 truncatedKeys 自身，避免测量→写入→再测量的循环）；
+ *  省略号层是绝对定位，不改变文本宽度，测量结果稳定。 */
+function setupTruncationWatcher(): void {
+  watch(
+    [rules, () => layoutStore.navVisible, collapsed],
+    () => {
+      nextTick(remeasureTruncated);
+    },
+    { deep: true },
+  );
 }
 
 function isCollapsed(rule: RuleVM): boolean {
@@ -717,6 +750,10 @@ onMounted(async () => {
   // 全局点击/滚动时关闭响应集右键菜单
   document.addEventListener("click", closeVariantMenu);
   document.addEventListener("scroll", closeVariantMenu, true);
+  // 监听容器尺寸变化（窗口缩放）重测 URL 截断
+  resizeObserver = new ResizeObserver(() => remeasureTruncated());
+  resizeObserver.observe(document.body);
+  setupTruncationWatcher();
   // 常驻订阅规则变更，不随网络监控录制开关
   await subscribeRuleChanges(onRuleChange);
 
@@ -737,6 +774,7 @@ onMounted(async () => {
 onUnmounted(() => {
   document.removeEventListener('click', closeVariantMenu);
   document.removeEventListener('scroll', closeVariantMenu, true);
+  resizeObserver?.disconnect();
 });
 
 watch(
@@ -770,8 +808,14 @@ watch(
             @mouseleave="onNavItemLeave"
           >
             <span class="rule-nav__dot"></span>
-            <span class="rule-nav__url">
-              {{ rule.urlPattern || "(未设置 URL)" }}
+            <span class="rule-nav__url url-clip" :class="{ 'is-truncated': truncatedKeys.has(rule._key) }" :data-key="rule._key">
+              <!-- 截断时 .url-clip__window 占内容区（右移出省略号位），文本在窗口内 row-reverse 溢出被窗口裁切，
+                   裁切线在留白右缘、省略号落在留白上不压字。不能只靠容器 padding：overflow:hidden 裁的是 padding box，
+                   padding 区仍会露出文本。 -->
+              <span class="url-clip__window">
+                <span class="url-clip__text">{{ rule.urlPattern || "(未设置 URL)" }}</span>
+              </span>
+              <span v-if="truncatedKeys.has(rule._key)" class="url-clip__ell">…</span>
             </span>
           </div>
         </el-tooltip>
@@ -881,7 +925,12 @@ watch(
               <div v-if="isCollapsed(rule)" class="rule-collapsed" @click="toggleRule(rule)">
                 <span class="rule-chevron">▸</span>
                 <el-switch v-model="rule.enabled" @change="saveRule(index)" @click.stop />
-                <span class="rule-collapsed__url">{{ rule.urlPattern || "(未设置 URL)" }}</span>
+                <span class="rule-collapsed__url url-clip" :class="{ 'is-truncated': truncatedKeys.has(rule._key) }" :data-key="rule._key">
+                  <span class="url-clip__window">
+                    <span class="url-clip__text">{{ rule.urlPattern || "(未设置 URL)" }}</span>
+                  </span>
+                  <span v-if="truncatedKeys.has(rule._key)" class="url-clip__ell">…</span>
+                </span>
               </div>
 
               <!-- 展开态：完整表单 -->
@@ -1124,12 +1173,61 @@ watch(
   min-width: 0;
   font-size: 13px;
   color: #86868b;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
-  /* 翻转省略方向：尾部完整展示，开头用省略号代替 */
-  direction: rtl;
-  text-align: left;
+}
+
+/* 超长 URL 从左端裁切、尾部保留（侧边栏与收起卡共用）。
+   .url-clip__window 是真正的裁切窗口：flex row-reverse 让文本溢出向左流出被裁切，
+   未截断时 justify-content: flex-end 把文本拉回左侧。
+   截断态 .url-clip 左侧留出省略号位（padding-left），窗口占满内容区，
+   裁切线因此落在留白右缘；省略号是绝对定位的兄弟元素，叠在留白上。
+   注意不能把 padding 直接加在窗口上再让文本溢出：overflow:hidden 裁的是 padding box，
+   padding 区仍会露出文本，省略号就会压在字上。
+   截断态用 .is-truncated（JS 测量后绑定），不用 :has()（旧版 macOS WKWebView 不支持）。 */
+.url-clip {
+  position: relative;
+  display: block;
+  overflow: hidden;
+}
+
+.url-clip.is-truncated {
+  padding-left: 22px;
+}
+
+.url-clip__window {
+  display: flex;
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+  overflow: hidden;
+  width: 100%;
+}
+
+/* 已截断：取消 justify，让内容从末端裁切、尾部保留 */
+.url-clip.is-truncated .url-clip__window {
+  justify-content: flex-start;
+}
+
+.url-clip__text {
+  flex: 0 0 auto;
+}
+
+.url-clip__ell {
+  position: absolute;
+  left: 0;
+  /* 垂直居中：省略号的三个点在字形里落在基线上，与 URL 字母主体（x-height）
+     错位，看起来偏低、像贴在字母上；按行高居中并略抬对齐到字母视觉中心 */
+  top: 50%;
+  transform: translateY(-58%);
+  /* 透明：裁切由容器 overflow:hidden 完成，这里只是字符，不画背景，
+     以免在灰色规则卡（#fafafa）上出现白块 */
+  background: transparent;
+  pointer-events: none;
+  /* 固定单行、不换行：没有显式宽度时窄容器会把 … 挤到第二行 */
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+  line-height: 1;
+  padding-left: 4px;
 }
 
 .rule-nav__item.is-active .rule-nav__url {
@@ -1293,15 +1391,13 @@ watch(
 }
 
 .rule-collapsed__url {
+  /* 占满剩余宽度，超长时由 .url-clip 从左端裁切 */
+  flex: 1;
+  min-width: 0;
   font-size: 14px;
   font-weight: 500;
   color: #1d1d1f;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
-  /* 翻转省略方向：尾部完整展示，开头用省略号代替 */
-  direction: rtl;
-  text-align: left;
 }
 
 .rule-card {
