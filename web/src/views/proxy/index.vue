@@ -603,13 +603,14 @@ async function handleDeleteRule(index: number) {
   if (rule.id) {
     try {
       await deleteRule(rule.id);
-      rules.value.splice(index, 1);
     } catch {
       return;
     }
-  } else {
-    rules.value.splice(index, 1);
   }
+  // 删除的回显事件可能先于 deleteRule 返回到达并已移除本条，
+  // 按对象身份移除，避免 index 失配误删相邻规则
+  const idx = rules.value.indexOf(rule);
+  if (idx >= 0) rules.value.splice(idx, 1);
   delete collapsed.value[rule._key];
 }
 
@@ -687,6 +688,16 @@ function onRuleChange(event: RuleChangeEvent) {
   if (server.serviceId !== form.id) return;
   const local = rules.value.find((r) => r.id === server.id);
   if (!local) {
+    // 本端刚 addRule 的新规则（id 还没从返回值写入、仍为空）会先收到自己的回显事件：
+    // 按 URL 认领这条未保存规则，避免被当成“另一端新建”而插入重复条目。
+    // 不做脏检查：_snapshot 要等 addRule 返回后才写入，此刻必然是 null。
+    const pending = rules.value.find(
+      (r) => !r.id && r.serviceId === form.id && r.urlPattern === server.urlPattern,
+    );
+    if (pending) {
+      applyServerRule(pending, server);
+      return;
+    }
     // 另一端新建的规则：追加到列表（后端是最新者在前）
     rules.value.unshift({
       ...server,
