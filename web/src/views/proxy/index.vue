@@ -17,7 +17,7 @@ import { useLayoutStore } from "@/stores";
 import * as prettier from "prettier/standalone";
 import * as parserBabel from "prettier/plugins/babel";
 import * as estree from "prettier/plugins/estree";
-import { Fold, Expand } from "@element-plus/icons-vue";
+import { Fold, Expand, Delete } from "@element-plus/icons-vue";
 
 const route = useRoute();
 const layoutStore = useLayoutStore();
@@ -148,7 +148,35 @@ function setRuleCollapsed(rule: RuleVM, value: boolean) {
 }
 
 function toggleRule(rule: RuleVM) {
-  setRuleCollapsed(rule, !isCollapsed(rule));
+  if (isCollapsed(rule)) {
+    expandRule(rule);
+  } else {
+    setRuleCollapsed(rule, true);
+  }
+}
+
+/** 展开规则，并在渲染完成后把 URL 输入框滚到尾部 */
+async function expandRule(rule: RuleVM) {
+  setRuleCollapsed(rule, false);
+  await nextTick();
+  scrollUrlInputToEnd(rule._key);
+}
+
+/** 各规则 URL 输入框的组件实例（key 为 RuleVM._key），展开后用于滚到尾部 */
+const urlInputs = new Map<string, { input?: HTMLInputElement }>();
+
+function setUrlInputRef(key: string, el: unknown) {
+  if (el) {
+    urlInputs.set(key, el as { input?: HTMLInputElement });
+  } else {
+    urlInputs.delete(key);
+  }
+}
+
+/** 规则展开后把 URL 输入框滚到尾部（与列表的尾部优先展示一致） */
+function scrollUrlInputToEnd(key: string) {
+  const input = urlInputs.get(key)?.input;
+  if (input) input.scrollLeft = input.scrollWidth;
 }
 
 function expandAll() {
@@ -227,7 +255,7 @@ async function handleNavClick(rule: RuleVM) {
     scrollToAndHighlight(rule._key);
     return;
   }
-  setRuleCollapsed(rule, false);
+  await expandRule(rule);
   // 等待展开渲染完成后再滚动，避免以收起态（更矮）的卡片定位导致头部偏移
   await nextTick();
   scrollToAndHighlight(rule._key);
@@ -763,9 +791,12 @@ onMounted(async () => {
     await loadService(id);
     // 跳转到规则并高亮（已保存规则的 _key 即其 id）
     if (ruleId) {
-      collapsed.value[ruleId] = false;
-      // 等待展开渲染完成后再滚动定位
-      await nextTick();
+      const rule = rules.value.find((r) => r._key === ruleId);
+      if (rule) {
+        await expandRule(rule);
+      } else {
+        collapsed.value[ruleId] = false;
+      }
       scrollToAndHighlight(ruleId);
     }
   }
@@ -931,6 +962,12 @@ watch(
                   </span>
                   <span v-if="truncatedKeys.has(rule._key)" class="url-clip__ell">…</span>
                 </span>
+                <!-- 收起态直接删除，不必先展开；阻止冒泡避免触发整行的展开 -->
+                <el-tooltip content="删除规则" placement="top">
+                  <el-icon class="rule-collapsed__delete" @click.stop="handleDeleteRule(index)">
+                    <Delete />
+                  </el-icon>
+                </el-tooltip>
               </div>
 
               <!-- 展开态：完整表单 -->
@@ -969,6 +1006,7 @@ watch(
                     <div class="form-group form-group-url">
                       <label class="form-label">URL 匹配模式</label>
                       <el-input
+                        :ref="(el) => setUrlInputRef(rule._key, el)"
                         v-model.trim="rule.urlPattern"
                         :placeholder="rule.isRegex ? '正则表达式，如 /api/.*' : '精确匹配，如 /api/users'"
                         @blur="saveRule(index)"
@@ -1398,6 +1436,18 @@ watch(
   font-weight: 500;
   color: #1d1d1f;
   white-space: nowrap;
+}
+
+.rule-collapsed__delete {
+  flex-shrink: 0;
+  font-size: 16px;
+  color: #86868b;
+  cursor: pointer;
+  transition: color 0.2s ease;
+}
+
+.rule-collapsed__delete:hover {
+  color: #f56c6c;
 }
 
 .rule-card {
