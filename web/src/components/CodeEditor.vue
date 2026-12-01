@@ -108,6 +108,9 @@ function onDialogKeydown(e: KeyboardEvent) {
   }
 }
 
+/** 按钮上展示的快捷键提示：macOS 用 ⌘ 符号，其它平台用 Ctrl */
+const shortcutHint = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘S" : "Ctrl+S";
+
 function setValue(val: string) {
   emit("update:modelValue", val);
   // 内容变更后清除上一次校验错误
@@ -255,7 +258,7 @@ defineExpose({ format, validate, markSaved, saveInPlace });
       />
       <div v-if="error" class="code-editor__error">{{ error }}</div>
       <template #footer>
-        <el-button @click="saveInPlace">保存</el-button>
+        <el-button @click="saveInPlace">保存 ({{ shortcutHint }})</el-button>
         <el-button @click="dialogVisible = false">完成</el-button>
       </template>
     </el-dialog>
