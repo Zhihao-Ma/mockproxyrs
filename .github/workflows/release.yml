@@ -79,6 +79,14 @@ jobs:
               Collapsed rules have a delete icon on the right, so they can be removed without expanding
             - 修复新建规则输入 URL 后列表出现重复条目的问题（规则变更回显被误认为另一端新建）
               Fixed a duplicate card appearing right after a new rule's URL was entered (the rule-change echo was mistaken for a rule created elsewhere)
+            - 修复窗口较宽时收起态规则的 URL 被推向右侧、左侧留出大段空白的问题
+              Fixed a wide collapsed rule pushing its URL to the right with a large gap on the left
+
+            **响应编辑器 / Response Editor**
+            - 弹窗内新增「保存」按钮，并支持 Ctrl/⌘+S 保存，无需关闭弹窗即可持久化
+              New 保存 button and Ctrl/⌘+S in the dialog to persist without closing it
+            - 修复 JSON 模式下「格式化」按钮文字丢失的问题
+              Fixed the 格式化 button label going blank in JSON mode
 
             **代理 / Proxy**
             - 开启 Mock 且转发录制的规则，上游转发失败时改为返回 Mock 响应，不再返回 500 错误；未开启 Mock 的透传不受影响
