@@ -94,6 +94,20 @@ let savedTimer: ReturnType<typeof setTimeout> | null = null;
 /** 弹窗显隐 */
 const dialogVisible = ref(false);
 
+/** 保存当前内容但不关闭弹窗：通知父组件持久化，并给出「已保存」反馈 */
+function saveInPlace() {
+  emit("save");
+  markSaved();
+}
+
+/** 弹窗内 Ctrl/Cmd+S：保存而不关闭（弹窗不抢走浏览器默认行为时才会到这里） */
+function onDialogKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    saveInPlace();
+  }
+}
+
 function setValue(val: string) {
   emit("update:modelValue", val);
   // 内容变更后清除上一次校验错误
@@ -155,7 +169,7 @@ function markSaved() {
   }, 1500);
 }
 
-defineExpose({ format, validate, markSaved });
+defineExpose({ format, validate, markSaved, saveInPlace });
 </script>
 
 <template>
@@ -198,6 +212,7 @@ defineExpose({ format, validate, markSaved });
       append-to-body
       destroy-on-close
       @closed="onDialogClosed"
+      @keydown="onDialogKeydown"
     >
       <template #header>
         <div class="code-editor__dialog-title">
@@ -240,6 +255,7 @@ defineExpose({ format, validate, markSaved });
       />
       <div v-if="error" class="code-editor__error">{{ error }}</div>
       <template #footer>
+        <el-button @click="saveInPlace">保存</el-button>
         <el-button @click="dialogVisible = false">完成</el-button>
       </template>
     </el-dialog>
