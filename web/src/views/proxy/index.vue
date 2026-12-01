@@ -89,35 +89,35 @@ const contentEl = ref<HTMLElement | null>(null);
 /** 当前 hover 到的规则条目 key，用于只在被截断时按条目显示 tooltip */
 const hoveredKey = ref("");
 
-/** URL 展示被截断的规则 key 集合（侧边栏 + 收起卡共用一套检测） */
-const truncatedKeys = ref<Set<string>>(new Set());
-
 /** 监听容器尺寸变化（窗口缩放）重测 URL 截断 */
 let resizeObserver: ResizeObserver | null = null;
 
-/** 判断元素内的 URL 文本是否超出裁切窗口宽度。
+/** 截断态 class：加在具体的 .url-clip 元素上（不是按规则 key 存，侧边栏和收起卡宽度不同，同一 URL 可能一个截断一个不截断） */
+const TRUNCATED_CLASS = "is-truncated";
+
+/** 判断 .url-clip 内的 URL 文本是否超出裁切窗口宽度。
  *  文本在 .url-clip__window 里被裁切，窗口宽即容器内容区（已扣除截断态的省略号留白），
  *  所以直接与窗口 clientWidth 比较，不需要再手动扣 padding。 */
-function isUrlTruncated(el: HTMLElement | null): boolean {
-  if (!el) return false;
+function isUrlTruncated(el: HTMLElement): boolean {
   const txt = el.querySelector<HTMLElement>(".url-clip__text");
   const win = el.querySelector<HTMLElement>(".url-clip__window");
   if (!txt || !win) return false;
   return txt.getBoundingClientRect().width > win.clientWidth;
 }
 
-/** 重新测量所有 URL 展示的截断状态（规则列表、窗口尺寸变化后调用） */
+/** 重新测量所有 URL 展示，按元素各自设置截断态（规则列表、窗口尺寸变化后调用）。
+ *  收敛性：无 class 时窗口宽 W，文本 T > W 则加 class；加后窗口缩为 W-22，仍有 T > W > W-22，保持。
+ *  有 class 时窗口 W-22，若 T ≤ W-22 则撤 class；撤后窗口 W，T ≤ W-22 < W，不再加。两个方向都稳定。 */
 function remeasureTruncated() {
-  const next = new Set<string>();
   for (const el of document.querySelectorAll<HTMLElement>(".url-clip")) {
-    if (isUrlTruncated(el)) next.add(el.dataset.key ?? "");
+    el.classList.toggle(TRUNCATED_CLASS, isUrlTruncated(el));
   }
-  truncatedKeys.value = next;
 }
 
 /** 悬浮整个规则条目：URL 截断时记录该条目 key 以显示 tooltip */
 function onNavItemEnter(rule: RuleVM, e: MouseEvent) {
-  if (isUrlTruncated((e.currentTarget as HTMLElement).querySelector<HTMLElement>(".url-clip"))) {
+  const clip = (e.currentTarget as HTMLElement).querySelector<HTMLElement>(".url-clip");
+  if (clip && isUrlTruncated(clip)) {
     hoveredKey.value = rule._key;
   }
 }
@@ -127,8 +127,7 @@ function onNavItemLeave() {
 }
 
 /** 渲染完成后重新测量截断状态。
- *  监听规则列表与侧边栏显隐（不监听 truncatedKeys 自身，避免测量→写入→再测量的循环）；
- *  省略号层是绝对定位，不改变文本宽度，测量结果稳定。 */
+ *  监听规则列表与侧边栏显隐（截断态直接写在元素 class 上，不经响应式状态，不存在测量→写入→再测量的循环）。 */
 function setupTruncationWatcher(): void {
   watch(
     [rules, () => layoutStore.navVisible, collapsed],
@@ -839,14 +838,14 @@ watch(
             @mouseleave="onNavItemLeave"
           >
             <span class="rule-nav__dot"></span>
-            <span class="rule-nav__url url-clip" :class="{ 'is-truncated': truncatedKeys.has(rule._key) }" :data-key="rule._key">
+            <span class="rule-nav__url url-clip" :data-key="rule._key">
               <!-- 截断时 .url-clip__window 占内容区（右移出省略号位），文本在窗口内 row-reverse 溢出被窗口裁切，
-                   裁切线在留白右缘、省略号落在留白上不压字。不能只靠容器 padding：overflow:hidden 裁的是 padding box，
-                   padding 区仍会露出文本。 -->
+                   裁切线在留白右缘、省略号落在留白上不压字。截断态由 remeasureTruncated 直接写在元素的
+                   is-truncated class 上（按元素各自判断，不按规则——侧边栏和收起卡宽度不同）。 -->
               <span class="url-clip__window">
                 <span class="url-clip__text">{{ rule.urlPattern || "(未设置 URL)" }}</span>
               </span>
-              <span v-if="truncatedKeys.has(rule._key)" class="url-clip__ell">…</span>
+              <span class="url-clip__ell">…</span>
             </span>
           </div>
         </el-tooltip>
@@ -956,11 +955,11 @@ watch(
               <div v-if="isCollapsed(rule)" class="rule-collapsed" @click="toggleRule(rule)">
                 <span class="rule-chevron">▸</span>
                 <el-switch v-model="rule.enabled" @change="saveRule(index)" @click.stop />
-                <span class="rule-collapsed__url url-clip" :class="{ 'is-truncated': truncatedKeys.has(rule._key) }" :data-key="rule._key">
+                <span class="rule-collapsed__url url-clip" :data-key="rule._key">
                   <span class="url-clip__window">
                     <span class="url-clip__text">{{ rule.urlPattern || "(未设置 URL)" }}</span>
                   </span>
-                  <span v-if="truncatedKeys.has(rule._key)" class="url-clip__ell">…</span>
+                  <span class="url-clip__ell">…</span>
                 </span>
                 <!-- 收起态直接删除，不必先展开；阻止冒泡避免触发整行的展开 -->
                 <el-tooltip content="删除规则" placement="top">
@@ -1249,6 +1248,8 @@ watch(
 }
 
 .url-clip__ell {
+  /* 默认隐藏，截断态才显示（class 由 remeasureTruncated 按元素设置） */
+  display: none;
   position: absolute;
   left: 0;
   /* 垂直居中：省略号的三个点在字形里落在基线上，与 URL 字母主体（x-height）
@@ -1265,6 +1266,10 @@ watch(
   white-space: nowrap;
   line-height: 1;
   padding-left: 4px;
+}
+
+.url-clip.is-truncated .url-clip__ell {
+  display: flex;
 }
 
 .rule-nav__item.is-active .rule-nav__url {
