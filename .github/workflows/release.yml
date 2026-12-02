@@ -81,6 +81,16 @@ jobs:
               Fixed a duplicate card appearing right after a new rule's URL was entered (the rule-change echo was mistaken for a rule created elsewhere)
             - 修复窗口较宽时收起态规则的 URL 被推向右侧、左侧留出大段空白的问题
               Fixed a wide collapsed rule pushing its URL to the right with a large gap on the left
+            - 修复短 URL 在收起态仍显示省略号、并与 URL 开头重叠的问题（截断状态按每个展示位置独立判断，布局稳定后再测量）
+              Fixed a short URL still showing an ellipsis overlapping its start in the collapsed row (truncation is now judged per location after layout settles)
+            - 展开态规则点击头部空白处即可收起，不必点中箭头；开关与删除按钮不受影响
+              Clicking anywhere on an expanded rule's header collapses it, not only the chevron; switches and delete keep acting on themselves
+
+            **服务 / Services**
+            - 服务列表的闪电图标区分运行状态：运行中实心、未启动空心，并在启动 / 停止后即时更新（其它入口的启停同样同步）
+              The sidebar bolt icon now reflects running state (filled when running, outlined when stopped) and updates immediately after start/stop, including changes made elsewhere
+            - 服务配置的目标地址输入框默认展示尾部，聚焦时也定位到尾部
+              The target URL field shows its tail by default and on focus
 
             **响应编辑器 / Response Editor**
             - 弹窗内新增「保存」按钮，并支持 Ctrl/⌘+S 保存，无需关闭弹窗即可持久化
