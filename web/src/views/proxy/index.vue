@@ -314,6 +314,15 @@ async function handleStop() {
   isRunning.value = false;
 }
 
+/** 目标地址输入框（el-autocomplete 实例），用于把原生 input 滚到尾部 */
+const targetUrlInputRef = ref<{ inputRef?: { input?: HTMLInputElement } } | null>(null);
+
+/** 目标地址通常尾部（域名后的路径）更有辨识度，默认与聚焦时都展示尾部 */
+function scrollTargetUrlToEnd() {
+  const input = targetUrlInputRef.value?.inputRef?.input;
+  if (input) input.scrollLeft = input.scrollWidth;
+}
+
 /** 目标地址历史记录（localStorage 持久化，按服务区分，每服务最多 10 条） */
 function targetHistoryKey(serviceId: string) {
   return `mockproxyrs:target-history:${serviceId}`;
@@ -742,6 +751,9 @@ async function loadService(id: string) {
       targetUrl: service.targetUrl,
     });
     isRunning.value = service.running;
+    // 目标地址输入框按 key 重建，等渲染完成后滚到尾部
+    await nextTick();
+    scrollTargetUrlToEnd();
     const ruleList = await listRules(id);
     rules.value = ruleList.map((r) => ({
       ...r,
@@ -932,11 +944,13 @@ watch(
             <el-form-item label="目标地址">
               <el-autocomplete
                 :key="form.id"
+                ref="targetUrlInputRef"
                 v-model="form.targetUrl"
                 :fetch-suggestions="queryTargetHistory"
                 trigger-on-focus
                 clearable
                 placeholder="输入目标地址，或从历史中选择"
+                @focus="scrollTargetUrlToEnd"
               >
                 <template #default="{ item }">
                   <div class="history-item">
@@ -1020,10 +1034,11 @@ watch(
 
               <!-- 展开态：完整表单 -->
               <template v-else>
-                <div class="rule-header">
+                <!-- 整个头部可点收起；开关区域（含标签）与删除按钮阻止冒泡 -->
+                <div class="rule-header" @click="toggleRule(rule)">
                   <div class="rule-header__left">
-                    <span class="rule-chevron" @click="toggleRule(rule)">▾</span>
-                    <div class="rule-switches">
+                    <span class="rule-chevron">▾</span>
+                    <div class="rule-switches" @click.stop>
                       <div class="switch-item">
                         <span class="switch-label">启用</span>
                         <el-switch v-model="rule.enabled" @change="saveRule(index)" />
@@ -1034,7 +1049,7 @@ watch(
                       </div>
                     </div>
                   </div>
-                  <el-button type="danger" text class="delete-btn" @click="handleDeleteRule(index)">
+                  <el-button type="danger" text class="delete-btn" @click.stop="handleDeleteRule(index)">
                     删除
                   </el-button>
                 </div>
@@ -1468,7 +1483,6 @@ watch(
   text-align: center;
   font-size: 12px;
   color: #86868b;
-  cursor: pointer;
   user-select: none;
   flex-shrink: 0;
 }
@@ -1519,11 +1533,16 @@ watch(
   justify-content: space-between;
   align-items: center;
   margin-bottom: 16px;
+  /* 整个头部可点收起（与收起态整行可点展开对称） */
+  cursor: pointer;
+  user-select: none;
 }
 
+/* 开关区域不参与收起：点标签/开关都是操作本身 */
 .rule-switches {
   display: flex;
   gap: 32px;
+  cursor: default;
 }
 
 .switch-item {
