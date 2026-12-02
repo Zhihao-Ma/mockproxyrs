@@ -89,28 +89,70 @@ const contentEl = ref<HTMLElement | null>(null);
 /** 当前 hover 到的规则条目 key，用于只在被截断时按条目显示 tooltip */
 const hoveredKey = ref("");
 
-/** 监听容器尺寸变化（窗口缩放）重测 URL 截断 */
-let resizeObserver: ResizeObserver | null = null;
+/** 监听每个裁切窗口的尺寸变化：窗口尺寸确定后必然触发一次回调，
+ *  不依赖 nextTick 时布局是否已稳定（首次挂载 / 字体加载 / 侧边栏动画都可能让 nextTick 时的宽度还不是最终值） */
+const windowResizeObserver = new ResizeObserver((entries) => {
+  for (const entry of entries) {
+    const clip = (entry.target as HTMLElement).closest<HTMLElement>(".url-clip");
+    if (clip) applyTruncation(clip);
+  }
+});
+
+/** 监听 body 尺寸变化（窗口缩放），兜底全量重测 */
+let bodyResizeObserver: ResizeObserver | null = null;
 
 /** 截断态 class：加在具体的 .url-clip 元素上（不是按规则 key 存，侧边栏和收起卡宽度不同，同一 URL 可能一个截断一个不截断） */
 const TRUNCATED_CLASS = "is-truncated";
 
 /** 判断 .url-clip 内的 URL 文本是否超出裁切窗口宽度。
  *  文本在 .url-clip__window 里被裁切，窗口宽即容器内容区（已扣除截断态的省略号留白），
- *  所以直接与窗口 clientWidth 比较，不需要再手动扣 padding。 */
+ *  所以直接与窗口 clientWidth 比较，不需要再手动扣 padding。
+ *  窗口尚未布局（宽度 0）时视为未截断，避免挂载瞬间误判。 */
 function isUrlTruncated(el: HTMLElement): boolean {
   const txt = el.querySelector<HTMLElement>(".url-clip__text");
   const win = el.querySelector<HTMLElement>(".url-clip__window");
   if (!txt || !win) return false;
-  return txt.getBoundingClientRect().width > win.clientWidth;
+  const winW = win.clientWidth;
+  if (winW === 0) return false;
+  return txt.getBoundingClientRect().width > winW;
 }
 
-/** 重新测量所有 URL 展示，按元素各自设置截断态（规则列表、窗口尺寸变化后调用）。
+/** 对单个 .url-clip 设置截断态。只在状态变化时写 class，
+ *  避免 ResizeObserver 回调里改 padding → 改窗口宽 → 再触发回调的同帧循环。
  *  收敛性：无 class 时窗口宽 W，文本 T > W 则加 class；加后窗口缩为 W-22，仍有 T > W > W-22，保持。
  *  有 class 时窗口 W-22，若 T ≤ W-22 则撤 class；撤后窗口 W，T ≤ W-22 < W，不再加。两个方向都稳定。 */
+function applyTruncation(clip: HTMLElement) {
+  const next = isUrlTruncated(clip);
+  if (clip.classList.contains(TRUNCATED_CLASS) !== next) {
+    clip.classList.toggle(TRUNCATED_CLASS, next);
+  }
+}
+
+/** 当前已被 windowResizeObserver 观察的裁切窗口。
+ *  ResizeObserver 不会因元素从 DOM 移除而自动解绑，需要显式 unobserve，否则增删规则会累积引用 */
+const observedWindows = new Set<HTMLElement>();
+
+/** 重新测量所有 URL 展示，按元素各自设置截断态；并把新出现的裁切窗口纳入尺寸监听 */
 function remeasureTruncated() {
-  for (const el of document.querySelectorAll<HTMLElement>(".url-clip")) {
-    el.classList.toggle(TRUNCATED_CLASS, isUrlTruncated(el));
+  const current = new Set<HTMLElement>();
+  for (const clip of document.querySelectorAll<HTMLElement>(".url-clip")) {
+    applyTruncation(clip);
+    const win = clip.querySelector<HTMLElement>(".url-clip__window");
+    if (!win) continue;
+    current.add(win);
+    if (!observedWindows.has(win)) {
+      windowResizeObserver.observe(win);
+      observedWindows.add(win);
+    }
+  }
+  // 规则被删除后其窗口已经不在 DOM 里，解除观察以释放引用
+  const stale: HTMLElement[] = [];
+  for (const win of observedWindows) {
+    if (!current.has(win)) stale.push(win);
+  }
+  for (const win of stale) {
+    windowResizeObserver.unobserve(win);
+    observedWindows.delete(win);
   }
 }
 
@@ -777,9 +819,9 @@ onMounted(async () => {
   // 全局点击/滚动时关闭响应集右键菜单
   document.addEventListener("click", closeVariantMenu);
   document.addEventListener("scroll", closeVariantMenu, true);
-  // 监听容器尺寸变化（窗口缩放）重测 URL 截断
-  resizeObserver = new ResizeObserver(() => remeasureTruncated());
-  resizeObserver.observe(document.body);
+  // 监听 body 尺寸变化（窗口缩放）兜底全量重测；每个裁切窗口另有自己的 ResizeObserver
+  bodyResizeObserver = new ResizeObserver(() => remeasureTruncated());
+  bodyResizeObserver.observe(document.body);
   setupTruncationWatcher();
   // 常驻订阅规则变更，不随网络监控录制开关
   await subscribeRuleChanges(onRuleChange);
@@ -804,7 +846,9 @@ onMounted(async () => {
 onUnmounted(() => {
   document.removeEventListener('click', closeVariantMenu);
   document.removeEventListener('scroll', closeVariantMenu, true);
-  resizeObserver?.disconnect();
+  bodyResizeObserver?.disconnect();
+  windowResizeObserver.disconnect();
+  observedWindows.clear();
 });
 
 watch(
