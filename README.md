@@ -1,10 +1,36 @@
 # Mockproxyrs
 
-一个轻量级的反向代理和 Mock 服务工具，帮助开发者快速搭建 API 模拟环境。
+一个轻量级的本地反向代理和 Mock 服务工具，帮助开发者快速搭建 API 模拟环境。
 
 ## 项目简介
 
 Mockproxyrs 是一个跨平台的代理与 Mock 工具，采用模块化架构设计，目前仅支持桌面应用。核心功能使用 Rust 编写，确保高性能和内存安全。
+
+### 工作方式
+
+Mockproxyrs 在本机监听一个端口，把收到的请求按规则处理：命中 Mock 规则的返回预设响应，其余转发到目标地址并把响应原样返回。使用时需要**主动把请求指向 Mockproxyrs 的监听地址**（例如把前端项目的 API base URL 改成 `http://127.0.0.1:8080`）。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant P as Mockproxyrs
+    participant T as 目标服务器
+
+    Note over C: API 地址指向 Mockproxyrs 的监听地址
+    C->>P: 发起请求
+
+    alt 命中 Mock 规则（按 URL + 方法匹配）
+        P-->>C: 返回预设响应（JSON 或 JS 脚本生成）
+    else 命中规则，且开启「转发并记录」
+        P->>T: 转发真实请求
+        T-->>P: 真实响应（记录到网络监控）
+        P-->>C: 仍返回预设响应
+    else 未命中规则
+        P->>T: 透传请求
+        T-->>P: 真实响应
+        P-->>C: 原样返回真实响应
+    end
+```
 
 ### 应用截图
 
@@ -15,7 +41,7 @@ Mockproxyrs 是一个跨平台的代理与 Mock 工具，采用模块化架构�
 
 ### 主要特性
 
-- **反向代理** - 将请求转发到目标服务器
+- **本地反向代理** - 将请求转发到目标服务器（不拦截流量、不处理证书）
 - **Mock 服务** - 根据规则返回自定义响应，无需真实后端
 - **响应集** - 一条规则保存多条命名响应，一键切换当前生效的响应
 - **规则匹配** - 支持路径、方法、多维度匹配
@@ -122,7 +148,7 @@ npm run build
 - `ResponseEvent` - 响应事件，用于推送到前端展示
 
 **proxy - 代理服务器**
-- `ProxyServer` - HTTP 代理服务器，处理请求转发和 Mock 响应
+- `ProxyServer` - 本地反向代理服务器，处理请求转发和 Mock 响应
 - `RuleMatcher` - 规则匹配器，根据 URL 匹配 Mock 规则
 - `RuleStore` - 规则与服务的统一存取入口：写仓库并同步到运行中的服务，IPC 命令与 MCP 共用
 - `UpstreamClient` - 上游客户端，负责转发请求到目标服务器，支持http、https
