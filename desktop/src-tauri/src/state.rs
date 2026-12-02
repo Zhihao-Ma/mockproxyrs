@@ -42,7 +42,10 @@ pub struct AppState {
     /// 事件通道（用于向前端推送响应事件，随网络监控录制开关）
     pub event_channel: Arc<RwLock<Option<Channel<ResponseEvent>>>>,
     /// 规则变更通道（常驻，不随录制开关；规则被任一入口改动时向前端推送）
-    pub rule_change_channel: Arc<RwLock<Option<Channel<RuleChangeEvent>>>>,
+    ///
+    /// 多个页面（侧边栏、规则页）可同时订阅，各自持有自己的 Channel；
+    /// 页面销毁后其 Channel 失效，发送失败时自动从列表移除。
+    pub rule_change_channel: Arc<RwLock<Vec<Channel<RuleChangeEvent>>>>,
     /// JS 脚本引擎
     pub script_engine: Arc<ScriptEngine>,
     /// 运行中的 MCP 服务器句柄
@@ -57,7 +60,7 @@ impl AppState {
             repository: Arc::new(repository),
             script_engine: Arc::new(script_engine),
             event_channel: Arc::new(RwLock::new(None)),
-            rule_change_channel: Arc::new(RwLock::new(None)),
+            rule_change_channel: Arc::new(RwLock::new(Vec::new())),
             mcp_server: Arc::new(RwLock::new(None)),
         }
     }
@@ -85,10 +88,10 @@ impl AppState {
 
 /// Tauri Channel 规则变更事件发射器
 ///
-/// 前端未订阅时（channel 为 None），事件被丢弃。
+/// 广播给所有订阅者；前端未订阅时（列表为空），事件被忽略。
 #[derive(Clone)]
 pub struct TauriRuleChangeEmitter {
-    pub channel: Arc<RwLock<Option<Channel<RuleChangeEvent>>>>,
+    pub channel: Arc<RwLock<Vec<Channel<RuleChangeEvent>>>>,
 }
 
 impl RuleChangeEmitter for TauriRuleChangeEmitter {
@@ -97,12 +100,9 @@ impl RuleChangeEmitter for TauriRuleChangeEmitter {
         event: RuleChangeEvent,
     ) -> Pin<Box<dyn Future<Output = mockproxyrs_core::error::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let channel_read = self.channel.read().await;
-            if let Some(ch) = channel_read.as_ref() {
-                ch.send(event).map_err(|e| {
-                    mockproxyrs_core::error::MockproxyrsError::Channel(e.to_string())
-                })?;
-            }
+            let mut channels = self.channel.write().await;
+            // 广播给所有订阅者；发送失败的（前端组件已销毁）移除，避免无效条目堆积
+            channels.retain(|ch| ch.send(event.clone()).is_ok());
             Ok(())
         })
     }

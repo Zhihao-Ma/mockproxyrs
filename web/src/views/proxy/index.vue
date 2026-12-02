@@ -780,6 +780,11 @@ function scrollToAndHighlight(id: string) {
  * 本条有未保存改动的规则跳过，避免把用户正在编辑的内容冲掉。
  */
 function onRuleChange(event: RuleChangeEvent) {
+  if (event.type === "serviceRunning") {
+    // 服务启停（本端按钮或将来的 MCP 工具触发）：同步状态徽标
+    if (event.serviceId === form.id) isRunning.value = event.running;
+    return;
+  }
   if (event.type === "deleted") {
     if (event.serviceId !== form.id) return;
     const idx = rules.value.findIndex((r) => r.id === event.ruleId);

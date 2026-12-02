@@ -217,4 +217,6 @@ export interface UpdateRuleParams {
  */
 export type RuleChangeEvent =
   | { type: "updated"; rule: MockRule }
-  | { type: "deleted"; ruleId: string; serviceId: string };
+  | { type: "deleted"; ruleId: string; serviceId: string }
+  /** 服务启停状态变化（桌面按钮 / 将来的 MCP 工具触发） */
+  | { type: "serviceRunning"; serviceId: string; running: boolean };

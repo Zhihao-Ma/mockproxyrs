@@ -49,6 +49,10 @@ impl EventEmitter for NoopEmitter {
 ///
 /// 规则被任一入口（桌面端、MCP、将来的 web 端）新增或修改后推送完整规则，
 /// 被删除后只推送 ID。前端据此局部刷新，使多个页面同时编辑时能看到彼此的改动。
+///
+/// 服务启停状态的变化也走这条常驻通道（[`RuleChangeEvent::ServiceRunning`]），
+/// 前端据此更新运行状态显示（侧边栏闪电图标、规则页状态徽标），
+/// 调用方（桌面按钮、将来的 MCP 工具）无需各自记得刷新。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum RuleChangeEvent {
@@ -57,6 +61,9 @@ pub enum RuleChangeEvent {
     /// 删除
     #[serde(rename_all = "camelCase")]
     Deleted { rule_id: String, service_id: String },
+    /// 服务启动或停止
+    #[serde(rename_all = "camelCase")]
+    ServiceRunning { service_id: String, running: bool },
 }
 
 /// 规则变更事件发射器 trait
@@ -64,7 +71,7 @@ pub enum RuleChangeEvent {
 /// 与 [`EventEmitter`]（请求/响应事件，随网络监控录制开关）分开：规则变更通道由应用
 /// 启动时常驻订阅，不依赖录制状态。
 pub trait RuleChangeEmitter: Send + Sync {
-    /// 发送规则变更事件
+    /// 发送规则 / 服务变更事件
     fn emit_rule_change(
         &self,
         event: RuleChangeEvent,
@@ -122,5 +129,17 @@ mod tests {
 
         let emitter = NoopRuleChangeEmitter;
         assert!(emitter.emit_rule_change(event).await.is_ok());
+    }
+
+    #[test]
+    fn test_service_running_event_serializes_with_type_tag() {
+        let event = RuleChangeEvent::ServiceRunning {
+            service_id: "s1".to_string(),
+            running: true,
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "serviceRunning");
+        assert_eq!(json["serviceId"], "s1");
+        assert_eq!(json["running"], true);
     }
 }

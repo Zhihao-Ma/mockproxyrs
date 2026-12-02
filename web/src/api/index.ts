@@ -26,7 +26,6 @@ import { Channel } from "@tauri-apps/api/core";
 import { ElMessage } from "element-plus";
 import type {
   McpStatus,
-  MockService,
   MockServiceDetail,
   MockRule,
   ResponseKind,
@@ -58,9 +57,9 @@ async function request<T>(command: string, args?: Record<string, unknown>): Prom
 
 // ==================== 服务管理 ====================
 
-/** 获取所有服务 */
-export function listServices(): Promise<MockService[]> {
-  return request<MockService[]>("list_services");
+/** 获取所有服务（含运行状态） */
+export function listServices(): Promise<MockServiceDetail[]> {
+  return request<MockServiceDetail[]>("list_services");
 }
 
 /** 获取服务状态列表 */

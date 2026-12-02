@@ -5,23 +5,29 @@ use tauri::{ipc::Channel, State};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::state::{AppState, TauriChannelEmitter};
+use crate::state::{AppState, TauriChannelEmitter, TauriRuleChangeEmitter};
 use mockproxyrs_core::domain::{
     Method, MockRule, MockRuleDTO, MockService, MockServiceDetail, ResponseEvent, ResponseKind,
     ServiceStatus, UpdateRuleParams,
 };
-use mockproxyrs_core::event::RuleChangeEvent;
+use mockproxyrs_core::event::{RuleChangeEmitter, RuleChangeEvent};
 use mockproxyrs_core::proxy::{ProxyServer, RuleMatcher};
 use mockproxyrs_core::MockRepository;
 
-/// 获取所有服务
+/// 获取所有服务（含运行状态，供服务列表区分已启动 / 未启动）
 #[tauri::command]
-pub async fn list_services(state: State<'_, AppState>) -> Result<Vec<MockService>, String> {
-    state
+pub async fn list_services(state: State<'_, AppState>) -> Result<Vec<MockServiceDetail>, String> {
+    let services = state
         .repository
         .list_services()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let mut result = Vec::with_capacity(services.len());
+    for service in services {
+        let running = state.is_service_running(&service.id).await;
+        result.push(MockServiceDetail::from_service(service, running));
+    }
+    Ok(result)
 }
 
 /// 获取服务状态
@@ -185,7 +191,11 @@ pub async fn start_service(id: String, state: State<'_, AppState>) -> Result<(),
     });
 
     let mut services = state.services.write().await;
-    services.insert(id, running_service);
+    services.insert(id.clone(), running_service);
+    drop(services);
+
+    // 推送运行状态变化，让侧边栏图标等处即时更新；推送失败只记日志
+    emit_service_running(&state, &id, true).await;
 
     Ok(())
 }
@@ -196,6 +206,7 @@ pub async fn stop_service(id: String, state: State<'_, AppState>) -> Result<(), 
     let mut services = state.services.write().await;
 
     let running = services.remove(&id).ok_or("服务未运行")?;
+    drop(services);
 
     // 发送关闭信号
     running
@@ -203,7 +214,23 @@ pub async fn stop_service(id: String, state: State<'_, AppState>) -> Result<(), 
         .send(true)
         .map_err(|e| format!("发送关闭信号失败: {}", e))?;
 
+    emit_service_running(&state, &id, false).await;
+
     Ok(())
+}
+
+/// 推送服务运行状态变化（走规则变更常驻通道，前端按 type 分发）
+async fn emit_service_running(state: &AppState, id: &str, running: bool) {
+    let emitter = TauriRuleChangeEmitter {
+        channel: state.rule_change_channel.clone(),
+    };
+    let event = RuleChangeEvent::ServiceRunning {
+        service_id: id.to_string(),
+        running,
+    };
+    if let Err(e) = emitter.emit_rule_change(event).await {
+        log::error!("Error emitting service running event: {}", e);
+    }
 }
 
 /// 获取服务的规则列表
@@ -460,12 +487,14 @@ pub async fn destroy_channel(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 /// 订阅规则变更事件（应用启动后常驻订阅，不随网络监控录制开关）
+///
+/// 支持多订阅者：侧边栏、规则页等各自订阅自己的 Channel，互不覆盖。
 #[tauri::command]
 pub async fn subscribe_rule_changes(
     on_change: Channel<RuleChangeEvent>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    *state.rule_change_channel.write().await = Some(on_change);
+    state.rule_change_channel.write().await.push(on_change);
     Ok(())
 }
 
