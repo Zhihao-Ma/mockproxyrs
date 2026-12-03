@@ -36,6 +36,7 @@ import type {
   UpdateServiceParams,
   CreateRuleParams,
   UpdateRuleParams,
+  UpgradeNotice,
 } from "@/types";
 
 /**
@@ -197,6 +198,17 @@ export async function subscribeRuleChanges(onChange: (event: RuleChangeEvent) =>
   const channel = new Channel<RuleChangeEvent>();
   channel.onmessage = onChange;
   await request<void>("subscribe_rule_changes", { onChange: channel });
+}
+
+// ==================== 应用 ====================
+
+/**
+ * 启动时检查版本更新：升级后返回提示（含当前版本的更新说明），首次启动或版本未变返回 null。
+ *
+ * 直接走 invoke 而不经 request：检测失败不该在启动时弹错误提示。
+ */
+export function checkAppUpdate(): Promise<UpgradeNotice | null> {
+  return invoke<UpgradeNotice | null>("check_app_update");
 }
 
 // ==================== MCP 服务器 ====================

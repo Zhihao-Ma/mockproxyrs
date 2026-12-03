@@ -51,6 +51,7 @@ interface RuleVM extends MockRule {
 
 /** 参与脏检查与局部刷新的规则自身字段（不含变体，变体走专用接口） */
 const RULE_FIELDS = [
+  "name",
   "urlPattern",
   "isRegex",
   "method",
@@ -156,10 +157,12 @@ function remeasureTruncated() {
   }
 }
 
-/** 悬浮整个规则条目：URL 截断时记录该条目 key 以显示 tooltip */
+/** 悬浮规则条目：有名称时名称遮住了 URL，总是显示 tooltip（名称 + URL）；无名称时只在 URL 被截断后显示 */
 function onNavItemEnter(rule: RuleVM, e: MouseEvent) {
+  // 就地重命名时输入框占住了文字位置，不再弹 tooltip
+  if (renamingKey.value === rule._key) return;
   const clip = (e.currentTarget as HTMLElement).querySelector<HTMLElement>(".url-clip");
-  if (clip && isUrlTruncated(clip)) {
+  if (clip && (rule.name || isUrlTruncated(clip))) {
     hoveredKey.value = rule._key;
   }
 }
@@ -169,10 +172,10 @@ function onNavItemLeave() {
 }
 
 /** 渲染完成后重新测量截断状态。
- *  监听规则列表与侧边栏显隐（截断态直接写在元素 class 上，不经响应式状态，不存在测量→写入→再测量的循环）。 */
+ *  监听规则列表、侧边栏显隐与就地重命名状态（输入框会替换掉 URL 展示，改完要重新挂载并测量）。 */
 function setupTruncationWatcher(): void {
   watch(
-    [rules, () => layoutStore.navVisible, collapsed],
+    [rules, () => layoutStore.navVisible, collapsed, renamingKey],
     () => {
       nextTick(remeasureTruncated);
     },
@@ -182,6 +185,11 @@ function setupTruncationWatcher(): void {
 
 function isCollapsed(rule: RuleVM): boolean {
   return collapsed.value[rule._key] === true;
+}
+
+/** 规则列表项的展示文案：有名称用名称，否则回退到 URL（未填 URL 时用占位文案） */
+function ruleLabel(rule: RuleVM): string {
+  return rule.name || rule.urlPattern || "(未设置 URL)";
 }
 
 function setRuleCollapsed(rule: RuleVM, value: boolean) {
@@ -370,6 +378,7 @@ function addNewRule() {
   rules.value.unshift({
     id: "",
     serviceId: form.id,
+    name: null,
     urlPattern: "",
     isRegex: false,
     method: "ALL",
@@ -393,11 +402,12 @@ function addNewRule() {
  */
 async function saveRule(index: number) {
   const rule = rules.value[index];
-  if (!rule.urlPattern) return;
+  if (!rule || !rule.urlPattern) return;
 
   if (!rule.id) {
     const id = await addRule({
       serviceId: form.id,
+      name: rule.name,
       urlPattern: rule.urlPattern,
       isRegex: rule.isRegex,
       method: rule.method,
@@ -423,6 +433,11 @@ async function saveRule(index: number) {
     if (cur !== old) {
       // 延迟为 null/undefined 视为相同
       if (k === "delayMs" && (cur ?? null) === (old ?? null)) continue;
+      // 名称的 null（未命名）在后端是「不改」，清除名称要发空字符串
+      if (k === "name") {
+        params.name = rule.name ?? "";
+        continue;
+      }
       (params as unknown as Record<string, unknown>)[k] = cur;
     }
   }
@@ -430,6 +445,12 @@ async function saveRule(index: number) {
 
   await updateRule(params);
   rule._snapshot = snapshotOf(rule);
+}
+
+/** 规则名称输入框失焦 / 清空：trim 后空值归一为 null（未命名），再走脏检查保存 */
+function commitName(rule: RuleVM) {
+  rule.name = rule.name?.trim() || null;
+  saveRule(rules.value.indexOf(rule));
 }
 
 /**
@@ -543,42 +564,123 @@ async function selectVariant(rule: RuleVM, variantId: string) {
   applyServerRule(rule, await selectVariantApi(rule.id, next));
 }
 
-/** 响应变体右键菜单状态：记录正在操作的规则、变体与菜单位置 */
-const variantMenu = reactive<{
-  visible: boolean;
-  rule: RuleVM | null;
-  variantId: string;
-  x: number;
-  y: number;
-}>({ visible: false, rule: null, variantId: "", x: 0, y: 0 });
+/** 右键菜单项：打开菜单时就把要执行的动作捕获在 run 里，点击时直接调用 */
+interface MenuItem {
+  label: string;
+  /** 危险操作（删除）显示为红色 */
+  danger?: boolean;
+  run: () => void;
+}
 
-/** 右键点击响应变体 tab：打开重命名/删除菜单 */
+/** 右键菜单状态：位置与菜单项（Teleport 到 body）；items 为空即关闭 */
+const contextMenu = reactive<{ x: number; y: number; items: MenuItem[] }>({
+  x: 0,
+  y: 0,
+  items: [],
+});
+
+/** 在鼠标位置打开菜单；全局点击 / 滚动时关闭 */
+function openContextMenu(e: MouseEvent, items: MenuItem[]) {
+  contextMenu.x = e.clientX;
+  contextMenu.y = e.clientY;
+  contextMenu.items = items;
+}
+
+function closeContextMenu() {
+  contextMenu.items = [];
+}
+
+/** 右键点击响应变体 tab：重命名 / 删除 */
 function openVariantMenu(rule: RuleVM, variantId: string, e: MouseEvent) {
-  variantMenu.visible = true;
-  variantMenu.rule = rule;
-  variantMenu.variantId = variantId;
-  variantMenu.x = e.clientX;
-  variantMenu.y = e.clientY;
+  openContextMenu(e, [
+    { label: "重命名", run: () => renameVariant(rule, variantId) },
+    { label: "删除", danger: true, run: () => deleteVariant(rule, variantId) },
+  ]);
 }
 
-function closeVariantMenu() {
-  variantMenu.visible = false;
+/** 右键点击侧边栏规则项：就地重命名（该项变成无边框输入框） */
+function openNavRuleMenu(rule: RuleVM, e: MouseEvent) {
+  openContextMenu(e, [{ label: "重命名", run: () => startNavRename(rule) }]);
 }
 
-/** 菜单中的重命名操作 */
-function menuRenameVariant() {
-  if (variantMenu.rule) {
-    renameVariant(variantMenu.rule, variantMenu.variantId);
+/** 右键点击配置页规则卡：展开该规则并聚焦接口名称输入框 */
+function openCardRuleMenu(rule: RuleVM, e: MouseEvent) {
+  openContextMenu(e, [{ label: "重命名", run: () => startCardRename(rule) }]);
+}
+
+/** 侧边栏就地重命名：正在重命名的规则 key（空 = 无）与输入草稿 */
+const renamingKey = ref("");
+const renameDraft = ref("");
+
+/** 就地重命名的输入框（同一时刻只渲染一个），用于聚焦与全选 */
+let navRenameInput: HTMLInputElement | null = null;
+
+function setNavRenameInput(el: unknown) {
+  navRenameInput = (el as HTMLInputElement | null) ?? null;
+}
+
+/** 开始就地重命名：列表项换成无边框输入框，并全选当前名称（直接输入即覆盖） */
+async function startNavRename(rule: RuleVM) {
+  // 正改着另一条：先把上一条提交，避免切换时丢掉未提交的编辑
+  if (renamingKey.value && renamingKey.value !== rule._key) {
+    const prev = rules.value.find((r) => r._key === renamingKey.value);
+    if (prev) commitNavRename(prev);
   }
-  closeVariantMenu();
+  hoveredKey.value = "";
+  renameDraft.value = rule.name ?? "";
+  renamingKey.value = rule._key;
+  await nextTick();
+  navRenameInput?.focus();
+  navRenameInput?.select();
 }
 
-/** 菜单中的删除操作 */
-function menuDeleteVariant() {
-  if (variantMenu.rule) {
-    deleteVariant(variantMenu.rule, variantMenu.variantId);
+/** 提交就地重命名：值没变不发请求；留空表示清除名称（回退显示 URL） */
+function commitNavRename(rule: RuleVM) {
+  if (renamingKey.value !== rule._key) return; // Esc / 重复触发
+  renamingKey.value = "";
+  const next = renameDraft.value.trim() || null;
+  if (next === (rule.name ?? null)) return;
+  rule.name = next;
+  saveRule(rules.value.indexOf(rule));
+}
+
+/** 取消就地重命名，保留原名称 */
+function cancelNavRename() {
+  renamingKey.value = "";
+}
+
+/** 就地重命名的键盘处理：Enter 提交、Esc 取消；输入法组合中的按键不处理 */
+function onNavRenameKey(e: KeyboardEvent, rule: RuleVM) {
+  if (e.isComposing) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    commitNavRename(rule);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    cancelNavRename();
   }
-  closeVariantMenu();
+}
+
+/** 配置页规则卡的接口名称输入框（key 为 RuleVM._key） */
+const nameInputs = new Map<string, { input?: HTMLInputElement }>();
+
+function setNameInputRef(key: string, el: unknown) {
+  if (el) {
+    nameInputs.set(key, el as { input?: HTMLInputElement });
+  } else {
+    nameInputs.delete(key);
+  }
+}
+
+/** 配置页重命名：先展开规则，再聚焦接口名称输入框并全选（与列表内联的重命名语义一致） */
+async function startCardRename(rule: RuleVM) {
+  setRuleCollapsed(rule, false);
+  await nextTick();
+  document.getElementById(rule._key)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  const input = nameInputs.get(rule._key)?.input;
+  // preventScroll：滚动交给上面的 scrollIntoView，避免聚焦时又跳一次
+  input?.focus({ preventScroll: true });
+  input?.select();
 }
 
 /** 新增响应变体 */
@@ -757,6 +859,7 @@ async function loadService(id: string) {
     const ruleList = await listRules(id);
     rules.value = ruleList.map((r) => ({
       ...r,
+      name: r.name ?? null,
       useScript: r.useScript,
       responseVariants: r.responseVariants ?? [],
       selectedVariantId: r.selectedVariantId ?? null,
@@ -820,6 +923,7 @@ function onRuleChange(event: RuleChangeEvent) {
     // 另一端新建的规则：追加到列表（后端是最新者在前）
     rules.value.unshift({
       ...server,
+      name: server.name ?? null,
       responseVariants: server.responseVariants ?? [],
       selectedVariantId: server.selectedVariantId ?? null,
       _key: server.id,
@@ -833,9 +937,9 @@ function onRuleChange(event: RuleChangeEvent) {
 }
 
 onMounted(async () => {
-  // 全局点击/滚动时关闭响应集右键菜单
-  document.addEventListener("click", closeVariantMenu);
-  document.addEventListener("scroll", closeVariantMenu, true);
+  // 全局点击/滚动时关闭右键菜单（响应变体的与规则共用的同一个）
+  document.addEventListener("click", closeContextMenu);
+  document.addEventListener("scroll", closeContextMenu, true);
   // 监听 body 尺寸变化（窗口缩放）兜底全量重测；每个裁切窗口另有自己的 ResizeObserver
   bodyResizeObserver = new ResizeObserver(() => remeasureTruncated());
   bodyResizeObserver.observe(document.body);
@@ -861,8 +965,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
-  document.removeEventListener('click', closeVariantMenu);
-  document.removeEventListener('scroll', closeVariantMenu, true);
+  document.removeEventListener('click', closeContextMenu);
+  document.removeEventListener('scroll', closeContextMenu, true);
   bodyResizeObserver?.disconnect();
   windowResizeObserver.disconnect();
   observedWindows.clear();
@@ -886,25 +990,45 @@ watch(
         <el-tooltip
           v-for="rule in rules"
           :key="rule._key"
-          :content="rule.urlPattern || ''"
           :visible="hoveredKey === rule._key"
           placement="right"
           manual
         >
+          <!-- 有名称时名称遮住了 URL：第一行名称、第二行 URL；无名称时只在 URL 截断后显示完整 URL -->
+          <template #content>
+            <template v-if="rule.name">
+              <div>{{ rule.name }}</div>
+              <div class="rule-nav__tip-url">{{ rule.urlPattern || "(未设置 URL)" }}</div>
+            </template>
+            <template v-else>{{ rule.urlPattern || "(未设置 URL)" }}</template>
+          </template>
           <div
             class="rule-nav__item"
-            :class="{ 'is-active': !isCollapsed(rule), 'is-enabled': rule.enabled }"
+            :class="{ 'is-active': !isCollapsed(rule), 'is-enabled': rule.enabled, 'is-renaming': renamingKey === rule._key }"
             @click="handleNavClick(rule)"
+            @contextmenu.prevent="openNavRuleMenu(rule, $event)"
             @mouseenter="onNavItemEnter(rule, $event)"
             @mouseleave="onNavItemLeave"
           >
             <span class="rule-nav__dot"></span>
-            <span class="rule-nav__url url-clip" :data-key="rule._key">
+            <!-- 就地重命名：无边框输入框（与 Windows 资源管理器一致），全选后直接输入覆盖 -->
+            <input
+              v-if="renamingKey === rule._key"
+              :ref="setNavRenameInput"
+              v-model="renameDraft"
+              class="rule-nav__rename"
+              type="text"
+              @click.stop
+              @contextmenu.prevent.stop
+              @keydown="onNavRenameKey($event, rule)"
+              @blur="commitNavRename(rule)"
+            />
+            <span v-else class="rule-nav__url url-clip" :data-key="rule._key">
               <!-- 截断时 .url-clip__window 占内容区（右移出省略号位），文本在窗口内 row-reverse 溢出被窗口裁切，
                    裁切线在留白右缘、省略号落在留白上不压字。截断态由 remeasureTruncated 直接写在元素的
                    is-truncated class 上（按元素各自判断，不按规则——侧边栏和收起卡宽度不同）。 -->
               <span class="url-clip__window">
-                <span class="url-clip__text">{{ rule.urlPattern || "(未设置 URL)" }}</span>
+                <span class="url-clip__text">{{ ruleLabel(rule) }}</span>
               </span>
               <span class="url-clip__ell">…</span>
             </span>
@@ -1014,16 +1138,30 @@ watch(
       <div class="rule-container">
           <template v-for="(rule, index) in rules" :key="rule._key">
             <div class="rule-card" :id="rule._key">
-              <!-- 收起态：折叠图标 + 启用开关 + URL -->
-              <div v-if="isCollapsed(rule)" class="rule-collapsed" @click="toggleRule(rule)">
+              <!-- 收起态：折叠图标 + 启用开关 + 名称/URL；右键可重命名 -->
+              <div
+                v-if="isCollapsed(rule)"
+                class="rule-collapsed"
+                @click="toggleRule(rule)"
+                @contextmenu.prevent="openCardRuleMenu(rule, $event)"
+              >
                 <span class="rule-chevron">▸</span>
                 <el-switch v-model="rule.enabled" @change="saveRule(index)" @click.stop />
-                <span class="rule-collapsed__url url-clip" :data-key="rule._key">
-                  <span class="url-clip__window">
-                    <span class="url-clip__text">{{ rule.urlPattern || "(未设置 URL)" }}</span>
+                <!-- 有名称时两行：第一行名称、第二行小字 URL；两行各自独立判断截断 -->
+                <div class="rule-collapsed__main" :class="{ 'is-named': rule.name }">
+                  <span v-if="rule.name" class="rule-collapsed__name url-clip" :data-key="`${rule._key}:name`">
+                    <span class="url-clip__window">
+                      <span class="url-clip__text">{{ rule.name }}</span>
+                    </span>
+                    <span class="url-clip__ell">…</span>
                   </span>
-                  <span class="url-clip__ell">…</span>
-                </span>
+                  <span class="rule-collapsed__url url-clip" :data-key="rule._key">
+                    <span class="url-clip__window">
+                      <span class="url-clip__text">{{ rule.urlPattern || "(未设置 URL)" }}</span>
+                    </span>
+                    <span class="url-clip__ell">…</span>
+                  </span>
+                </div>
                 <!-- 收起态直接删除，不必先展开；阻止冒泡避免触发整行的展开 -->
                 <el-tooltip content="删除规则" placement="top">
                   <el-icon class="rule-collapsed__delete" @click.stop="handleDeleteRule(index)">
@@ -1034,8 +1172,12 @@ watch(
 
               <!-- 展开态：完整表单 -->
               <template v-else>
-                <!-- 整个头部可点收起；开关区域（含标签）与删除按钮阻止冒泡 -->
-                <div class="rule-header" @click="toggleRule(rule)">
+                <!-- 整个头部可点收起；开关区域（含标签）与删除按钮阻止冒泡；右键可重命名 -->
+                <div
+                  class="rule-header"
+                  @click="toggleRule(rule)"
+                  @contextmenu.prevent="openCardRuleMenu(rule, $event)"
+                >
                   <div class="rule-header__left">
                     <span class="rule-chevron">▾</span>
                     <div class="rule-switches" @click.stop>
@@ -1054,7 +1196,21 @@ watch(
                   </el-button>
                 </div>
                 <div class="rule-body">
+                  <!-- 接口名称与方法一行（名称可长，占剩余宽度）；URL 单独一行 -->
                   <div class="form-row">
+                    <div class="form-group form-group-name">
+                      <label class="form-label">接口名称</label>
+                      <!-- 失焦 / 清空时 trim 并归一（空 = 未命名），再按脏检查保存 -->
+                      <el-input
+                        :ref="(el) => setNameInputRef(rule._key, el)"
+                        v-model="rule.name"
+                        placeholder="可选，留空显示 URL"
+                        clearable
+                        @blur="commitName(rule)"
+                        @clear="commitName(rule)"
+                        @keyup.enter="commitName(rule)"
+                      />
+                    </div>
                     <div class="form-group form-group-method">
                       <label class="form-label">方法</label>
                       <el-select v-model="rule.method" @change="saveRule(index)">
@@ -1066,6 +1222,8 @@ watch(
                         />
                       </el-select>
                     </div>
+                  </div>
+                  <div class="form-row">
                     <div class="form-group form-group-url">
                       <label class="form-label">URL 匹配模式</label>
                       <el-input
@@ -1182,15 +1340,22 @@ watch(
         </div>
     </el-card>
     </div>
-    <!-- 响应集 tab 右键菜单：重命名 / 删除 -->
+    <!-- 右键菜单（响应变体：重命名 / 删除；规则：重命名），Teleport 到 body -->
     <Teleport to="body">
       <div
-        v-if="variantMenu.visible"
-        class="variant-context-menu"
-        :style="{ left: variantMenu.x + 'px', top: variantMenu.y + 'px' }"
+        v-if="contextMenu.items.length"
+        class="context-menu"
+        :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
       >
-        <div class="variant-context-menu__item" @click="menuRenameVariant">重命名</div>
-        <div class="variant-context-menu__item variant-context-menu__item--danger" @click="menuDeleteVariant">删除</div>
+        <div
+          v-for="(item, i) in contextMenu.items"
+          :key="i"
+          class="context-menu__item"
+          :class="{ 'context-menu__item--danger': item.danger }"
+          @click="item.run(); closeContextMenu()"
+        >
+          {{ item.label }}
+        </div>
       </div>
     </Teleport>
   </main>
@@ -1276,6 +1441,22 @@ watch(
   white-space: nowrap;
 }
 
+/* 列表项就地重命名：无边框输入框，文字样式与 URL 展示行一致 */
+.rule-nav__rename {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: #1d1d1f;
+  line-height: 20px;
+  user-select: text;
+}
+
 /* 超长 URL 从左端裁切、尾部保留（侧边栏与收起卡共用）。
    .url-clip__window 是真正的裁切窗口：flex row-reverse 让文本溢出向左流出被裁切，
    未截断时 justify-content: flex-end 把文本拉回左侧。
@@ -1312,7 +1493,8 @@ watch(
 }
 
 .url-clip__ell {
-  /* 默认隐藏，截断态才显示（class 由 remeasureTruncated 按元素设置） */
+  /* 默认隐藏，截断态才显示（class 由 remeasureTruncated 按元素设置）。
+     注意：整条规则里只能有这一处 display，否则会覆盖掉隐藏态，省略号就会叠在文字开头。 */
   display: none;
   position: absolute;
   left: 0;
@@ -1324,9 +1506,8 @@ watch(
      以免在灰色规则卡（#fafafa）上出现白块 */
   background: transparent;
   pointer-events: none;
-  /* 固定单行、不换行：没有显式宽度时窄容器会把 … 挤到第二行 */
-  display: flex;
   align-items: center;
+  /* 固定单行、不换行：没有显式宽度时窄容器会把 … 挤到第二行 */
   white-space: nowrap;
   line-height: 1;
   padding-left: 4px;
@@ -1495,14 +1676,30 @@ watch(
   padding: 4px 0;
 }
 
-.rule-collapsed__url {
-  /* 占满剩余宽度，超长时由 .url-clip 从左端裁切 */
+/* 名称 / URL 的纵向容器：占满剩余宽度，两行各自是独立的 .url-clip */
+.rule-collapsed__main {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 名称行与无名称时的 URL 行都是主标题样式，超长时由 .url-clip 从左端裁切 */
+.rule-collapsed__name,
+.rule-collapsed__url {
   min-width: 0;
   font-size: 14px;
   font-weight: 500;
   color: #1d1d1f;
   white-space: nowrap;
+}
+
+/* 有名称时 URL 退为第二行的小字说明 */
+.rule-collapsed__main.is-named .rule-collapsed__url {
+  font-size: 12px;
+  font-weight: 400;
+  color: #86868b;
 }
 
 .rule-collapsed__delete {
@@ -1578,6 +1775,11 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.form-group-name {
+  flex: 1;
+  min-width: 0;
 }
 
 .form-group-method {
@@ -1807,8 +2009,8 @@ watch(
   background-color: rgba(245, 108, 108, 0.1);
 }
 
-/* 响应集右键菜单：Teleport 到 body，scoped 命中不了，需全局 */
-.variant-context-menu {
+/* 右键菜单：Teleport 到 body，scoped 命中不了，需全局 */
+.context-menu {
   position: fixed;
   z-index: 9999;
   min-width: 120px;
@@ -1819,7 +2021,7 @@ watch(
   border: 1px solid rgba(0, 0, 0, 0.06);
 }
 
-.variant-context-menu__item {
+.context-menu__item {
   padding: 7px 12px;
   font-size: 13px;
   color: #1d1d1f;
@@ -1828,15 +2030,21 @@ watch(
   user-select: none;
 }
 
-.variant-context-menu__item:hover {
+.context-menu__item:hover {
   background: #f0f0f5;
 }
 
-.variant-context-menu__item--danger {
+.context-menu__item--danger {
   color: #f56c6c;
 }
 
-.variant-context-menu__item--danger:hover {
+.context-menu__item--danger:hover {
   background: rgba(245, 108, 108, 0.1);
+}
+
+/* 规则列表 tooltip 的第二行（URL）：Teleport 到 body，需全局 */
+.rule-nav__tip-url {
+  font-size: 12px;
+  opacity: 0.85;
 }
 </style>

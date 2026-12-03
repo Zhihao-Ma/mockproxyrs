@@ -72,7 +72,7 @@ pub fn run() {
 
     let repository = SqliteRepository::new(&db_path).expect("Failed to initialize database");
     let script_engine = ScriptEngine::new().expect("Failed to initialize script engine");
-    let state = AppState::new(repository, script_engine);
+    let state = AppState::new(repository, script_engine, data_dir.clone());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -110,6 +110,8 @@ pub fn run() {
             start_mcp_server,
             stop_mcp_server,
             get_mcp_status,
+            // 应用
+            check_app_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -193,6 +193,7 @@ Vue 3 单页应用：
 
 
 ### Mock 规则
+接口名称：可选，仅用于规则列表与规则卡的展示，不参与匹配；留空则显示 URL。右键规则列表项或收起态规则卡可重命名，展开态规则卡内也有「接口名称」输入框
 启用：是否启用规则，启用状态将返回mock响应，未启用直接请求目标地址并返回
 转发并记录：启用状态下，开关打开将请求目标地址并记录真实响应然后返回mock响应
 方法：请求方法get、post等
@@ -249,6 +250,23 @@ Mock 规则的 URL 匹配语义（按优先级，命中即停）：
 
 - Rust 代码遵循 `cargo fmt` 格式化标准
 - TypeScript/Vue 代码使用项目配置的 ESLint 规则
+
+### 版本与发布
+
+版本号写在五个文件里（`core/Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`web/package.json`、`desktop/package.json`），用 `bump-version.sh` 统一修改：
+
+```bash
+./bump-version.sh 0.4.0-beta.8   # 指定版本号（测试版也在版本文件里带 -beta.N 后缀）
+./bump-version.sh patch           # 或 major / minor：在 X.Y.Z 上递增，得到正式版号
+```
+
+脚本会同时做三件事：
+
+- 把 `CHANGELOG.md` 的 `[Unreleased]` 小节改名为该版本（应用内「版本更新」弹窗按版本号从这里抽取更新说明，每个版本发布前先把变更写进 `[Unreleased]`）
+- 测试版在 `tauri.conf.json` 的 `bundle.windows.wix.version` 写入 `X.Y.Z.N`：Tauri 打 Windows MSI 时只接受纯数字版本号，`0.4.0-beta.8` 这样的预发布号会直接报错；正式版会移除该字段
+- 更新 `Cargo.lock` 中 workspace 自有 crate 的版本
+
+发布步骤：运行脚本 → 提交 → 在要发布的提交上打 `v<版本号>` tag 并推送。tag 带 `-` 后缀时 release workflow 会发布为 Pre-release。
 
 ## 许可证
 

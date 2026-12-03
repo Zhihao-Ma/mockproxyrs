@@ -50,11 +50,17 @@ pub struct AppState {
     pub script_engine: Arc<ScriptEngine>,
     /// 运行中的 MCP 服务器句柄
     pub mcp_server: Arc<RwLock<Option<McpHttpServer>>>,
+    /// 应用数据目录（data.db、日志、上次启动版本号等都在这里）
+    pub data_dir: std::path::PathBuf,
 }
 
 impl AppState {
     /// 创建新的应用状态
-    pub fn new(repository: SqliteRepository, script_engine: ScriptEngine) -> Self {
+    pub fn new(
+        repository: SqliteRepository,
+        script_engine: ScriptEngine,
+        data_dir: std::path::PathBuf,
+    ) -> Self {
         Self {
             services: Arc::new(RwLock::new(HashMap::new())),
             repository: Arc::new(repository),
@@ -62,6 +68,7 @@ impl AppState {
             event_channel: Arc::new(RwLock::new(None)),
             rule_change_channel: Arc::new(RwLock::new(Vec::new())),
             mcp_server: Arc::new(RwLock::new(None)),
+            data_dir,
         }
     }
 

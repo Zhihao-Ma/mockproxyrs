@@ -102,6 +102,7 @@ impl McpTools {
         });
         let content_desc = "响应内容，原样返回：Content-Type 固定 application/json;charset=UTF-8，不做 JSON 校验；kind=script 时是 JS 函数体";
         let variant_name = s("变体名称，仅作展示标签，脚本与匹配都引用不到；引用变体请用 id");
+        let rule_name = s("规则名称，仅作展示标签，不参与匹配；传空字符串或 null 清除名称");
 
         vec![
             tool(
@@ -128,6 +129,7 @@ impl McpTools {
                  is_regex=true 时为正则表达式；未传的字段取默认值，其中 enabled 默认 true。",
                 json!({
                     "service_id": service_id,
+                    "name": rule_name,
                     "url_pattern": url_pattern,
                     "method": method,
                     "is_regex": is_regex,
@@ -145,6 +147,7 @@ impl McpTools {
                  不改变响应变体与激活项，请用 select_response_variant 等工具。返回更新后的规则。",
                 json!({
                     "rule_id": rule_id,
+                    "name": rule_name,
                     "url_pattern": url_pattern,
                     "method": method,
                     "is_regex": is_regex,
@@ -442,6 +445,8 @@ fn finish<T: Serialize>(result: crate::error::Result<T>) -> ArgsResult<ToolResul
 /// 由 select_response_variant 等工具单独维护。
 #[derive(Default)]
 struct RulePatch {
+    /// 已 trim 的名称；空串表示清除名称（回退为未命名）
+    name: Option<String>,
     url_pattern: Option<String>,
     method: Option<String>,
     is_regex: Option<bool>,
@@ -456,6 +461,14 @@ impl RulePatch {
     /// 解析工具参数；类型错误以协议错误返回
     fn from_args(args: &Args) -> ArgsResult<Self> {
         let mut patch = Self::default();
+        if let Some(v) = args.get("name") {
+            // null 与空串都表示清除名称
+            let raw = match v {
+                Value::Null => String::new(),
+                v => value_as_str(v, "name")?,
+            };
+            patch.name = Some(raw.trim().to_string());
+        }
         if let Some(v) = args.get("url_pattern") {
             patch.url_pattern = Some(value_as_str(v, "url_pattern")?);
         }
@@ -490,6 +503,9 @@ impl RulePatch {
 
     /// 把携带的字段应用到规则上；未携带的字段保持不变
     fn apply(&self, rule: &mut MockRule) {
+        if let Some(v) = &self.name {
+            rule.name = (!v.is_empty()).then(|| v.clone());
+        }
         if let Some(v) = &self.url_pattern {
             rule.url_pattern = v.clone();
         }
@@ -681,6 +697,82 @@ mod tests {
             .unwrap();
         let fetched: MockRule = serde_json::from_str(&r.text).unwrap();
         assert_eq!(fetched, updated);
+    }
+
+    /// 规则名称经 MCP 的完整生命周期：创建时指定 → update 时改 → 不传 name 不变 → 空串 / null 清除
+    #[tokio::test]
+    async fn test_rule_name_via_create_and_update() {
+        let (tools, svc) = setup().await;
+
+        let call = |name: &'static str, a: Args| {
+            let tools = &tools;
+            async move { tools.call(name, &a).await.unwrap() }
+        };
+
+        let r = call(
+            "create_rule",
+            args(&[
+                ("service_id", json!(svc)),
+                ("url_pattern", json!("/api/login")),
+                ("name", json!("  登录接口  ")),
+            ]),
+        )
+        .await;
+        let rule: MockRule = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(
+            rule.name.as_deref(),
+            Some("登录接口"),
+            "创建时可指定名称，两端空白裁掉"
+        );
+
+        // 只改 URL：名称保留
+        let r = call(
+            "update_rule",
+            args(&[
+                ("rule_id", json!(rule.id)),
+                ("url_pattern", json!("/api/v2/login")),
+            ]),
+        )
+        .await;
+        let updated: MockRule = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(
+            updated.name.as_deref(),
+            Some("登录接口"),
+            "未传 name 保持不变"
+        );
+
+        // 改名
+        let r = call(
+            "update_rule",
+            args(&[("rule_id", json!(rule.id)), ("name", json!("登出接口"))]),
+        )
+        .await;
+        let updated: MockRule = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(updated.name.as_deref(), Some("登出接口"));
+
+        // 空串与 null 都是清除
+        for clear in [json!(""), Value::Null] {
+            let r = call(
+                "update_rule",
+                args(&[("rule_id", json!(rule.id)), ("name", clear)]),
+            )
+            .await;
+            let updated: MockRule = serde_json::from_str(&r.text).unwrap();
+            assert_eq!(updated.name, None);
+        }
+
+        // 非字符串的 name 以协议错误返回
+        let err = match tools
+            .call(
+                "update_rule",
+                &args(&[("rule_id", json!(rule.id)), ("name", json!(3))]),
+            )
+            .await
+        {
+            Err(e) => e,
+            Ok(r) => panic!("expected protocol error, got is_error={}", r.is_error),
+        };
+        assert!(err.contains("name"), "{}", err);
     }
 
     #[tokio::test]

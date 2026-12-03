@@ -54,6 +54,7 @@ const INSTRUCTIONS: &str = r#"Mockproxyrs 桌面应用的规则管理接口。�
 ## 数据模型
 规则（MockRule）：
 - id、serviceId
+- name：规则名称，仅作展示标签，不参与匹配；null 表示未命名。create_rule 可直接指定，update_rule 可改，传空字符串或 null 清除
 - urlPattern：匹配模式，匹配语义见下文「URL 匹配」
 - isRegex：urlPattern 是否按正则解释
 - method：ALL / GET / POST / PUT / DELETE（大小写不敏感）
@@ -319,13 +320,14 @@ mod tests {
                 "instructions 缺少 URL 匹配关键词: {kw}"
             );
         }
-        // 当前模型：每条响应有类型 + 单一内容槽
+        // 当前模型：每条响应有类型 + 单一内容槽；规则名称仅作展示标签
         for kw in [
             "kind",
             "content",
             "useScript",
             "mockResponse",
             "selectedVariantId",
+            "规则名称",
         ] {
             assert!(
                 instructions.contains(kw),

@@ -159,6 +159,9 @@ impl std::fmt::Display for Method {
 pub struct MockRule {
     pub id: String,
     pub service_id: String,
+    /// 规则名称：仅作展示标签，不参与匹配；None 表示未命名（展示时回退到 url_pattern）
+    #[serde(default)]
+    pub name: Option<String>,
     /// URL 匹配模式
     pub url_pattern: String,
     /// 是否为正则匹配（true=正则匹配，false=精确匹配）
@@ -191,6 +194,9 @@ pub struct MockRule {
 pub struct MockRuleDTO {
     pub id: Option<String>,
     pub service_id: Option<String>,
+    /// 规则名称（仅作展示标签）；空白视为未命名
+    #[serde(default)]
+    pub name: Option<String>,
     /// URL 匹配模式
     pub url_pattern: Option<String>,
     /// 是否为正则匹配（true=正则匹配，false=精确匹配）
@@ -220,6 +226,8 @@ pub struct MockRuleDTO {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateRuleParams {
     pub id: String,
+    /// 规则名称（仅作展示标签）；传空字符串表示清除名称，回退为展示 URL
+    pub name: Option<String>,
     /// URL 匹配模式
     pub url_pattern: Option<String>,
     /// 是否为正则匹配（true=正则匹配，false=精确匹配）
@@ -254,6 +262,7 @@ impl MockRule {
         Self {
             id,
             service_id,
+            name: None,
             url_pattern,
             is_regex,
             method,
@@ -652,6 +661,7 @@ mod tests {
         let rule: MockRule = serde_json::from_str(json).unwrap();
         assert_eq!(rule.delay_ms, None);
         assert!(!rule.use_script, "默认响应默认为静态");
+        assert_eq!(rule.name, None, "缺省 name 视为未命名");
         // 响应集字段缺省：无变体、未选中
         assert!(rule.response_variants.is_empty());
         assert_eq!(rule.selected_variant_id, None);
@@ -659,6 +669,21 @@ mod tests {
         let json = serde_json::to_string(&rule).unwrap();
         let parsed: MockRule = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, rule);
+    }
+
+    #[test]
+    fn test_mock_rule_name_serde() {
+        let mut rule = base_rule();
+        rule.name = Some("登录接口".into());
+        let json = serde_json::to_string(&rule).unwrap();
+        assert!(json.contains("\"name\":\"登录接口\""));
+        let parsed: MockRule = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("登录接口"));
+
+        // 未命名序列化为 null，前端按 null 回退到 URL 展示
+        rule.name = None;
+        let json = serde_json::to_string(&rule).unwrap();
+        assert!(json.contains("\"name\":null"));
     }
 
     fn variant(id: &str, body: &str) -> MockResponseVariant {

@@ -174,7 +174,7 @@ impl MockRepository for SqliteRepository {
         let conn = self.get_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id
+                "SELECT id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name
                  FROM mock_rule WHERE service_id = ?
                  ORDER BY created_at DESC, rowid DESC",
             )
@@ -209,7 +209,7 @@ impl MockRepository for SqliteRepository {
         let conn = self.get_conn()?;
         let result = conn
             .query_row(
-                "SELECT id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id
+                "SELECT id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name
                  FROM mock_rule WHERE id = ?",
                 params![id],
                 Self::row_to_rule,
@@ -228,19 +228,27 @@ impl MockRepository for SqliteRepository {
     /// 只写规则自身的列；响应变体由 [`MockRepository::add_variant`] 等方法按行维护，
     /// 当前激活项由 [`MockRepository::set_selected_variant`] 单独维护（更新已有规则时不覆盖，
     /// 避免用旧快照保存规则时把别处刚切换的激活项冲掉；新插入的行该列恒为 NULL）。
+    ///
+    /// 名称在此归一：trim 后为空的名称一律存为 NULL（未命名），保证各入口写入的数据一致。
     async fn save_rule(&self, rule: &MockRule) -> Result<()> {
         let _lock = self.write_lock.write().await;
         let conn = self.get_conn()?;
 
         let method = Self::method_to_string(&rule.method);
+        let name = rule
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         conn.execute(
-            r#"INSERT INTO mock_rule (id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            r#"INSERT INTO mock_rule (id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
                    url_pattern = excluded.url_pattern,
                    is_regex = excluded.is_regex,
                    method = excluded.method,
@@ -261,6 +269,7 @@ impl MockRepository for SqliteRepository {
                 rule.delay_ms.map(|v| v as i64),
                 rule.use_script as i32,
                 rule.selected_variant_id.as_deref(),
+                name,
                 now_ms,
             ],
         )
@@ -404,7 +413,7 @@ impl SqliteRepository {
     ///
     /// 列顺序须与 list_rules / get_rule 的 SELECT 一致：
     /// 0 id, 1 service_id, 2 url_pattern, 3 is_regex, 4 method, 5 enabled, 6 forward_and_record,
-    /// 7 mock_response, 8 delay_ms, 9 use_script, 10 selected_variant_id
+    /// 7 mock_response, 8 delay_ms, 9 use_script, 10 selected_variant_id, 11 name
     fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<MockRule> {
         let method: String = row.get(4)?;
         let is_regex: i32 = row.get(3)?;
@@ -414,6 +423,7 @@ impl SqliteRepository {
         Ok(MockRule {
             id: row.get(0)?,
             service_id: row.get(1)?,
+            name: row.get(11)?,
             url_pattern: row.get(2)?,
             is_regex: is_regex != 0,
             method: Self::parse_method(&method),
@@ -574,6 +584,62 @@ mod tests {
         repo.delete_rule("rule-1").await.unwrap();
         let found = repo.get_rule("rule-1").await.unwrap();
         assert!(found.is_none());
+    }
+
+    /// 规则名称：正常持久化；trim 后为空的名称归一为 NULL（未命名）；更新其它字段不冲掉名称
+    #[tokio::test]
+    async fn test_rule_name_roundtrip_and_blank_clears() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        repo.save_service(&MockService::new(
+            "svc-name".into(),
+            "Name".into(),
+            "127.0.0.1:8080".into(),
+            "https://example.com".into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut rule = MockRule::new(
+            "rule-name".into(),
+            "svc-name".into(),
+            "/api/login".into(),
+            false,
+            Method::Post,
+            true,
+            false,
+            "{}".into(),
+            None,
+            false,
+        );
+        rule.name = Some("  登录接口  ".into());
+        repo.save_rule(&rule).await.unwrap();
+        let found = repo.get_rule("rule-name").await.unwrap().unwrap();
+        assert_eq!(
+            found.name.as_deref(),
+            Some("登录接口"),
+            "名称持久化且两端空白被裁掉"
+        );
+        assert_eq!(
+            repo.list_rules("svc-name").await.unwrap()[0].name,
+            found.name,
+            "列表读取同样带名称"
+        );
+
+        // 只改 URL，名称保留
+        rule.url_pattern = "/api/logout".into();
+        repo.save_rule(&rule).await.unwrap();
+        assert_eq!(
+            repo.get_rule("rule-name").await.unwrap().unwrap().name,
+            Some("登录接口".into())
+        );
+
+        // 空白名称 = 清除
+        rule.name = Some("   ".into());
+        repo.save_rule(&rule).await.unwrap();
+        assert_eq!(
+            repo.get_rule("rule-name").await.unwrap().unwrap().name,
+            None
+        );
     }
 
     #[tokio::test]
@@ -1031,6 +1097,7 @@ mod tests {
         let rule = repo.get_rule("rule-1").await.unwrap().unwrap();
         assert_eq!(rule.delay_ms, None);
         assert!(!rule.use_script, "存量规则默认响应为静态");
+        assert_eq!(rule.name, None, "存量规则迁移后为未命名");
         // 响应集列在迁移 005 中加入、变体在 006 中分表，存量规则应得到安全的缺省值
         assert!(
             rule.response_variants.is_empty(),

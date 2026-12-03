@@ -40,5 +40,6 @@ declare module 'vue' {
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     Sidebar: typeof import('./components/Sidebar.vue')['default']
+    UpgradeDialog: typeof import('./components/UpgradeDialog.vue')['default']
   }
 }

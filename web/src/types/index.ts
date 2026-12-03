@@ -78,6 +78,8 @@ export type Method = "ALL" | "GET" | "POST" | "PUT" | "DELETE";
 export interface MockRule {
   id: string;
   serviceId: string;
+  /** 规则名称：仅作展示标签，不参与匹配；null 表示未命名（展示时回退到 urlPattern） */
+  name: string | null;
   /** URL 匹配模式 */
   urlPattern: string;
   /** 是否为正则匹配（true=正则匹配，false=精确匹配） */
@@ -179,6 +181,8 @@ export interface UpdateServiceParams {
  */
 export interface CreateRuleParams {
   serviceId: string;
+  /** 规则名称（可选）；空白视为未命名 */
+  name?: string | null;
   urlPattern: string;
   isRegex?: boolean;
   method?: Method;
@@ -198,6 +202,8 @@ export interface CreateRuleParams {
  */
 export interface UpdateRuleParams {
   id: string;
+  /** 规则名称；传空字符串表示清除名称（回退为展示 URL），不传保持不变 */
+  name?: string;
   urlPattern?: string;
   isRegex?: boolean;
   /** HTTP 方法（ALL/GET/POST/PUT/DELETE，大小写不敏感） */
@@ -220,3 +226,16 @@ export type RuleChangeEvent =
   | { type: "deleted"; ruleId: string; serviceId: string }
   /** 服务启停状态变化（桌面按钮 / 将来的 MCP 工具触发） */
   | { type: "serviceRunning"; serviceId: string; running: boolean };
+
+/**
+ * 版本更新提示（应用升级后首次启动时后端返回）
+ *
+ * notes 为 CHANGELOG 中当前版本的小节（Markdown）；没有对应小节时为 null。
+ */
+export interface UpgradeNotice {
+  /** 上次启动时的版本号 */
+  from: string;
+  /** 当前版本号 */
+  to: string;
+  notes: string | null;
+}

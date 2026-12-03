@@ -262,7 +262,7 @@ pub async fn get_rule(id: String, state: State<'_, AppState>) -> Result<MockRule
 pub async fn add_rule(params: MockRuleDTO, state: State<'_, AppState>) -> Result<String, String> {
     let id = Uuid::new_v4().to_string();
     let is_regex = params.is_regex.unwrap_or(false);
-    let rule = MockRule::new(
+    let mut rule = MockRule::new(
         id.clone(),
         params.service_id.ok_or("service_id 不能为空")?,
         params.url_pattern.ok_or("url_pattern 不能为空")?,
@@ -274,6 +274,8 @@ pub async fn add_rule(params: MockRuleDTO, state: State<'_, AppState>) -> Result
         params.delay_ms,
         params.use_script.unwrap_or(false),
     );
+    // 名称：空白由仓库归一为未命名
+    rule.name = params.name;
 
     state
         .rule_store()
@@ -296,6 +298,10 @@ pub async fn update_rule(
     state
         .rule_store()
         .update_rule(&params.id, |rule| {
+            // 传空字符串表示清除名称（仓库把空白归一为未命名）
+            if let Some(v) = params.name {
+                rule.name = Some(v);
+            }
             if let Some(v) = params.url_pattern {
                 rule.url_pattern = v;
             }
