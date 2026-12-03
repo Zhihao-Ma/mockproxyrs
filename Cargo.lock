@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "mockproxyrs"
-version = "0.4.0"
+version = "0.4.0-beta.8"
 dependencies = [
  "dirs",
  "fast_log",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "mockproxyrs-core"
-version = "0.4.0"
+version = "0.4.0-beta.8"
 dependencies = [
  "async-trait",
  "flate2",

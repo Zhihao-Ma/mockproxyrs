@@ -44,6 +44,18 @@ jobs:
 
             ### 变更内容 / Changes
 
+            **规则命名 / Rule Names**
+            - 规则支持接口命名：列表与收起态规则卡优先显示名称（收起态第二行以小字显示 URL）；右键规则列表项变成无边框输入框就地重命名（全选、回车或失焦保存、值未变不保存），右键配置页规则卡会展开并聚焦接口名称输入框
+              Rules can be named. The rule list and collapsed cards show the name first (collapsed cards keep the URL on a smaller second line). Right-click a rule in the list to rename it inline (borderless input, text selected, Enter or blur saves, unchanged values are not sent); right-click a rule card to expand it and focus the name field
+            - MCP 的 `create_rule` / `update_rule` 支持 `name`（空串或 null 清除名称）；展开态规则卡的「接口名称」与方法同一行，URL 单独一行
+              MCP `create_rule` / `update_rule` accept `name` (empty string or null clears it); in the expanded rule card the name shares a row with the method, and the URL gets its own row
+
+            **版本更新提示 / Version Update Notice**
+            - 升级后首次启动展示从哪个版本更新到哪个版本及当前版本的变更内容；内容过长时在弹窗内部滚动（暂时仅中文）
+              After upgrading, the first launch shows the previous and current version plus the current release notes; long notes scroll inside the dialog (Chinese only for now)
+            - 测试版之间升级也会提示：版本号写入应用，由 `bump-version.sh` 维护（测试版在版本文件中带 `-beta.N` 后缀）
+              Beta-to-beta upgrades are noticed too: the version is embedded in the app and maintained by `bump-version.sh` (beta builds carry a `-beta.N` suffix)
+
             **响应集 / Response Sets**
             - 规则可保存多条命名响应，在 Mock 响应编辑器上方以 tab 展示，点击切换当前生效的响应；再点一次已激活的 tab 则取消激活，回到规则默认响应
               Rules can store multiple named responses, shown as tabs above the mock editor; click to switch, click the active tab again to fall back to the rule's default response
@@ -83,6 +95,8 @@ jobs:
               Fixed a wide collapsed rule pushing its URL to the right with a large gap on the left
             - 修复短 URL 在收起态仍显示省略号、并与 URL 开头重叠的问题（截断状态按每个展示位置独立判断，布局稳定后再测量）
               Fixed a short URL still showing an ellipsis overlapping its start in the collapsed row (truncation is now judged per location after layout settles)
+            - 修复未截断的规则名称/URL 仍显示省略号、并压在文字开头的问题
+              Fixed the ellipsis being shown (over the first characters) even when the rule name/URL was not truncated
             - 展开态规则点击头部空白处即可收起，不必点中箭头；开关与删除按钮不受影响
               Clicking anywhere on an expanded rule's header collapses it, not only the chevron; switches and delete keep acting on themselves
 
