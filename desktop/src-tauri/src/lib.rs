@@ -72,7 +72,7 @@ pub fn run() {
 
     let repository = SqliteRepository::new(&db_path).expect("Failed to initialize database");
     let script_engine = ScriptEngine::new().expect("Failed to initialize script engine");
-    let state = AppState::new(repository, script_engine);
+    let state = AppState::new(repository, script_engine, data_dir.clone());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -89,15 +89,29 @@ pub fn run() {
             stop_service,
             // 规则管理
             list_rules,
+            get_rule,
             add_rule,
             update_rule,
             delete_rule,
             delete_rules_by_service,
+            // 响应变体
+            add_variant,
+            rename_variant,
+            update_variant,
+            select_variant,
+            delete_variant,
             // 事件通道
             create_channel,
             destroy_channel,
+            subscribe_rule_changes,
             // 脚本校验
             validate_script,
+            // MCP 服务器
+            start_mcp_server,
+            stop_mcp_server,
+            get_mcp_status,
+            // 应用
+            check_app_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

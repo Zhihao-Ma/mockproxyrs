@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import Sidebar from "@/components/Sidebar.vue";
 import Content from "@/components/Content.vue";
+import UpgradeDialog from "@/components/UpgradeDialog.vue";
 </script>
 
 <template>
   <div class="app-container">
     <Sidebar />
     <Content />
+    <UpgradeDialog />
   </div>
 </template>
 
