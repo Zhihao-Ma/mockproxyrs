@@ -147,7 +147,7 @@ echo "📦 安装 desktop 依赖..."
 echo ""
 echo "🎉 版本升级完成！新版本: $NEW_VER"
 if [ -n "$MSI_VER" ]; then
-  echo "   Windows MSI 版本号: $MSI_VER（已写入 tauri.conf.json 的 bundle.windows.wix.version）"
+  echo "   Windows MSI 版本号: ${MSI_VER}（已写入 tauri.conf.json 的 bundle.windows.wix.version）"
 fi
 echo ""
 echo "👉 提交命令（精确 add，勿用 git add . 以免卷入无关文件）："
