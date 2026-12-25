@@ -10,7 +10,11 @@ use tokio::sync::RwLock;
 
 use super::MockRepository;
 use super::migrations::MIGRATIONS;
-use crate::domain::{Method, MockResponseVariant, MockRule, MockService, ResponseKind};
+use crate::conflict::RuleMeta;
+use crate::domain::{
+    Method, MockResponseVariant, MockRule, MockService, ResponseKind, RuleGroup, RuleGroupSummary,
+    normalize_group_name,
+};
 use crate::error::{MockproxyrsError, Result};
 
 /// SQLite 数据仓库实现
@@ -21,9 +25,18 @@ pub struct SqliteRepository {
 }
 
 impl SqliteRepository {
+    fn connection_manager(path: Option<&Path>) -> SqliteConnectionManager {
+        let manager = match path {
+            Some(path) => SqliteConnectionManager::file(path),
+            None => SqliteConnectionManager::memory(),
+        };
+        // 显式开启外键，不依赖 bundled SQLite 的编译默认值；每个池连接都会执行。
+        manager.with_init(|conn| conn.execute_batch("PRAGMA foreign_keys = ON;"))
+    }
+
     /// 创建新的 SQLite 仓库
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let manager = SqliteConnectionManager::file(path);
+        let manager = Self::connection_manager(Some(path.as_ref()));
         let pool = Pool::builder()
             .build(manager)
             .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
@@ -44,7 +57,7 @@ impl SqliteRepository {
 
     /// 创建内存数据库（用于测试）
     pub fn in_memory() -> Result<Self> {
-        let manager = SqliteConnectionManager::memory();
+        let manager = Self::connection_manager(None);
         let pool = Pool::builder()
             .build(manager)
             .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
@@ -88,6 +101,44 @@ impl SqliteRepository {
             "DELETE" => Method::Delete,
             _ => Method::All,
         }
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    /// 在写锁/事务内分配插入顺序：max(now_ms, 当前最大 created_at + 1)
+    fn allocate_created_at(tx: &rusqlite::Transaction<'_>, table: &str) -> Result<i64> {
+        debug_assert!(matches!(table, "mock_rule" | "mock_rule_group"));
+        let max: i64 = tx
+            .query_row(
+                &format!("SELECT COALESCE(MAX(created_at), 0) FROM {table}"),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        Ok(Self::now_ms().max(max + 1))
+    }
+
+    /// 分组摘要查询（单条 / 列表共用聚合列）
+    const GROUP_SUMMARY_SELECT: &'static str = "SELECT g.id, g.service_id, g.name, g.created_at,
+                COUNT(r.id),
+                COALESCE(SUM(CASE WHEN r.enabled = 1 THEN 1 ELSE 0 END), 0)
+         FROM mock_rule_group g
+         LEFT JOIN mock_rule r ON r.group_id = g.id";
+
+    fn row_to_group_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<RuleGroupSummary> {
+        Ok(RuleGroupSummary {
+            id: row.get(0)?,
+            service_id: row.get(1)?,
+            name: row.get(2)?,
+            created_at: row.get(3)?,
+            rule_count: row.get(4)?,
+            enabled_count: row.get(5)?,
+        })
     }
 }
 
@@ -162,19 +213,36 @@ impl MockRepository for SqliteRepository {
 
     async fn delete_service(&self, id: &str) -> Result<()> {
         let _lock = self.write_lock.write().await;
-        let conn = self.get_conn()?;
-
-        conn.execute("DELETE FROM mock_service WHERE id = ?", params![id])
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
             .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
 
-        Ok(())
+        // 单事务显式按依赖顺序删除，不依赖命令层分次调用或编译期外键默认值
+        tx.execute(
+            "DELETE FROM mock_response_variant WHERE rule_id IN (SELECT id FROM mock_rule WHERE service_id = ?1)",
+            params![id],
+        )
+        .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        tx.execute("DELETE FROM mock_rule WHERE service_id = ?1", params![id])
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM mock_rule_group WHERE service_id = ?1",
+            params![id],
+        )
+        .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        tx.execute("DELETE FROM mock_service WHERE id = ?1", params![id])
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))
     }
 
     async fn list_rules(&self, service_id: &str) -> Result<Vec<MockRule>> {
         let conn = self.get_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name
+                "SELECT id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name, group_id, created_at
                  FROM mock_rule WHERE service_id = ?
                  ORDER BY created_at DESC, rowid DESC",
             )
@@ -209,7 +277,7 @@ impl MockRepository for SqliteRepository {
         let conn = self.get_conn()?;
         let result = conn
             .query_row(
-                "SELECT id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name
+                "SELECT id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name, group_id, created_at
                  FROM mock_rule WHERE id = ?",
                 params![id],
                 Self::row_to_rule,
@@ -232,7 +300,10 @@ impl MockRepository for SqliteRepository {
     /// 名称在此归一：trim 后为空的名称一律存为 NULL（未命名），保证各入口写入的数据一致。
     async fn save_rule(&self, rule: &MockRule) -> Result<()> {
         let _lock = self.write_lock.write().await;
-        let conn = self.get_conn()?;
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
 
         let method = Self::method_to_string(&rule.method);
         let name = rule
@@ -240,42 +311,94 @@ impl MockRepository for SqliteRepository {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        conn.execute(
-            r#"INSERT INTO mock_rule (id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-               ON CONFLICT(id) DO UPDATE SET
-                   name = excluded.name,
-                   url_pattern = excluded.url_pattern,
-                   is_regex = excluded.is_regex,
-                   method = excluded.method,
-                   enabled = excluded.enabled,
-                   forward_and_record = excluded.forward_and_record,
-                   mock_response = excluded.mock_response,
-                   delay_ms = excluded.delay_ms,
-                   use_script = excluded.use_script"#,
-            params![
-                rule.id,
-                rule.service_id,
-                rule.url_pattern,
-                rule.is_regex as i32,
-                method,
-                rule.enabled as i32,
-                rule.forward_and_record as i32,
-                rule.mock_response,
-                rule.delay_ms.map(|v| v as i64),
-                rule.use_script as i32,
-                rule.selected_variant_id.as_deref(),
-                name,
-                now_ms,
-            ],
-        )
-        .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mock_rule WHERE id = ?1)",
+                params![rule.id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
 
-        Ok(())
+        if exists {
+            // 更新只写规则自身字段：group_id、created_at 与激活变体由各自独立入口维护
+            tx.execute(
+                r#"UPDATE mock_rule SET
+                       name = ?2,
+                       url_pattern = ?3,
+                       is_regex = ?4,
+                       method = ?5,
+                       enabled = ?6,
+                       forward_and_record = ?7,
+                       mock_response = ?8,
+                       delay_ms = ?9,
+                       use_script = ?10
+                   WHERE id = ?1"#,
+                params![
+                    rule.id,
+                    name,
+                    rule.url_pattern,
+                    rule.is_regex as i32,
+                    method,
+                    rule.enabled as i32,
+                    rule.forward_and_record as i32,
+                    rule.mock_response,
+                    rule.delay_ms.map(|v| v as i64),
+                    rule.use_script as i32,
+                ],
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        } else {
+            if let Some(group_id) = rule.group_id.as_deref() {
+                let group_service: Option<String> = tx
+                    .query_row(
+                        "SELECT service_id FROM mock_rule_group WHERE id = ?1",
+                        params![group_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+                match group_service {
+                    None => {
+                        return Err(MockproxyrsError::NotFound(format!(
+                            "规则分组不存在: {}",
+                            group_id
+                        )));
+                    }
+                    Some(service_id) if service_id != rule.service_id => {
+                        return Err(MockproxyrsError::Validation(format!(
+                            "规则分组 {} 不属于服务 {}",
+                            group_id, rule.service_id
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            let created_at = Self::allocate_created_at(&tx, "mock_rule")?;
+            tx.execute(
+                r#"INSERT INTO mock_rule (id, service_id, url_pattern, is_regex, method, enabled, forward_and_record, mock_response, delay_ms, use_script, selected_variant_id, name, group_id, created_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"#,
+                params![
+                    rule.id,
+                    rule.service_id,
+                    rule.url_pattern,
+                    rule.is_regex as i32,
+                    method,
+                    rule.enabled as i32,
+                    rule.forward_and_record as i32,
+                    rule.mock_response,
+                    rule.delay_ms.map(|v| v as i64),
+                    rule.use_script as i32,
+                    rule.selected_variant_id.as_deref(),
+                    name,
+                    rule.group_id.as_deref(),
+                    created_at,
+                ],
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        }
+
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))
     }
 
     async fn delete_rule(&self, id: &str) -> Result<()> {
@@ -288,17 +411,46 @@ impl MockRepository for SqliteRepository {
         Ok(())
     }
 
-    async fn delete_rules_by_service(&self, service_id: &str) -> Result<()> {
+    async fn delete_rules_by_service(&self, service_id: &str) -> Result<Vec<String>> {
         let _lock = self.write_lock.write().await;
-        let conn = self.get_conn()?;
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
 
-        conn.execute(
-            "DELETE FROM mock_rule WHERE service_id = ?",
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mock_service WHERE id = ?1)",
+                params![service_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        if !exists {
+            return Err(MockproxyrsError::NotFound(format!(
+                "服务不存在: {}",
+                service_id
+            )));
+        }
+
+        let rule_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM mock_rule WHERE service_id = ?1")
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![service_id], |row| row.get(0))
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?
+        };
+        // 变体随 mock_rule 的 ON DELETE CASCADE 删除；分组保留（D7）
+        tx.execute(
+            "DELETE FROM mock_rule WHERE service_id = ?1",
             params![service_id],
         )
         .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
-
-        Ok(())
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        Ok(rule_ids)
     }
 
     async fn add_variant(&self, variant: &MockResponseVariant) -> Result<()> {
@@ -405,6 +557,386 @@ impl MockRepository for SqliteRepository {
             .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
         Self::require_affected(changed, rule_id)
     }
+
+    // ==================== 规则分组 ====================
+
+    async fn list_rule_groups(&self, service_id: &str) -> Result<Vec<RuleGroupSummary>> {
+        let conn = self.get_conn()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "{} WHERE g.service_id = ?1 GROUP BY g.id ORDER BY g.created_at DESC, g.rowid DESC",
+                Self::GROUP_SUMMARY_SELECT
+            ))
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        let groups = stmt
+            .query_map(params![service_id], Self::row_to_group_summary)
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        Ok(groups)
+    }
+
+    async fn get_rule_group(&self, id: &str) -> Result<Option<RuleGroup>> {
+        let conn = self.get_conn()?;
+        conn.query_row(
+            "SELECT id, service_id, name, created_at FROM mock_rule_group WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(RuleGroup {
+                    id: row.get(0)?,
+                    service_id: row.get(1)?,
+                    name: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| MockproxyrsError::Database(e.to_string()))
+    }
+
+    async fn get_rule_group_summary(&self, id: &str) -> Result<Option<RuleGroupSummary>> {
+        let conn = self.get_conn()?;
+        conn.query_row(
+            &format!(
+                "{} WHERE g.id = ?1 GROUP BY g.id",
+                Self::GROUP_SUMMARY_SELECT
+            ),
+            params![id],
+            Self::row_to_group_summary,
+        )
+        .optional()
+        .map_err(|e| MockproxyrsError::Database(e.to_string()))
+    }
+
+    async fn create_rule_group(&self, group: &RuleGroup) -> Result<RuleGroupSummary> {
+        let _lock = self.write_lock.write().await;
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+
+        let service_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mock_service WHERE id = ?1)",
+                params![group.service_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        if !service_exists {
+            return Err(MockproxyrsError::NotFound(format!(
+                "服务不存在: {}",
+                group.service_id
+            )));
+        }
+        let created_at = Self::allocate_created_at(&tx, "mock_rule_group")?;
+        let name = normalize_group_name(group.name.clone());
+        tx.execute(
+            "INSERT INTO mock_rule_group (id, service_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![group.id, group.service_id, name, created_at],
+        )
+        .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+
+        Ok(RuleGroupSummary {
+            id: group.id.clone(),
+            service_id: group.service_id.clone(),
+            name,
+            created_at,
+            rule_count: 0,
+            enabled_count: 0,
+        })
+    }
+
+    async fn rename_rule_group(&self, id: &str, name: Option<&str>) -> Result<RuleGroupSummary> {
+        let _lock = self.write_lock.write().await;
+        let conn = self.get_conn()?;
+        let name = normalize_group_name(name.map(str::to_string));
+        let changed = conn
+            .execute(
+                "UPDATE mock_rule_group SET name = ?1 WHERE id = ?2",
+                params![name, id],
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        if changed == 0 {
+            return Err(MockproxyrsError::NotFound(format!(
+                "规则分组不存在: {}",
+                id
+            )));
+        }
+        drop(conn);
+        self.get_rule_group_summary(id)
+            .await?
+            .ok_or_else(|| MockproxyrsError::NotFound(format!("规则分组不存在: {}", id)))
+    }
+
+    async fn delete_rule_group(
+        &self,
+        id: &str,
+        delete_rules: bool,
+    ) -> Result<(String, Vec<String>)> {
+        let _lock = self.write_lock.write().await;
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+
+        let service_id: Option<String> = tx
+            .query_row(
+                "SELECT service_id FROM mock_rule_group WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        let Some(service_id) = service_id else {
+            return Err(MockproxyrsError::NotFound(format!(
+                "规则分组不存在: {}",
+                id
+            )));
+        };
+
+        let rule_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM mock_rule WHERE group_id = ?1")
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![id], |row| row.get(0))
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?
+        };
+
+        if delete_rules {
+            // 先删规则（变体随 CASCADE 删除），再删分组；不能先删分组否则规则被 SET NULL
+            tx.execute("DELETE FROM mock_rule WHERE group_id = ?1", params![id])
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        } else {
+            tx.execute(
+                "UPDATE mock_rule SET group_id = NULL WHERE group_id = ?1",
+                params![id],
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        }
+        tx.execute("DELETE FROM mock_rule_group WHERE id = ?1", params![id])
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+
+        Ok((service_id, rule_ids))
+    }
+
+    async fn set_rule_group(&self, rule_id: &str, group_id: Option<&str>) -> Result<()> {
+        let _lock = self.write_lock.write().await;
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+
+        let rule_service: Option<String> = tx
+            .query_row(
+                "SELECT service_id FROM mock_rule WHERE id = ?1",
+                params![rule_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        let Some(rule_service) = rule_service else {
+            return Err(MockproxyrsError::NotFound(format!(
+                "规则不存在: {}",
+                rule_id
+            )));
+        };
+        if let Some(group_id) = group_id {
+            let group_service: Option<String> = tx
+                .query_row(
+                    "SELECT service_id FROM mock_rule_group WHERE id = ?1",
+                    params![group_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            let Some(group_service) = group_service else {
+                return Err(MockproxyrsError::NotFound(format!(
+                    "规则分组不存在: {}",
+                    group_id
+                )));
+            };
+            if group_service != rule_service {
+                return Err(MockproxyrsError::Validation(format!(
+                    "规则分组 {} 不属于规则所在服务",
+                    group_id
+                )));
+            }
+        }
+
+        tx.execute(
+            "UPDATE mock_rule SET group_id = ?1 WHERE id = ?2",
+            params![group_id, rule_id],
+        )
+        .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))
+    }
+
+    async fn set_rules_enabled_by_group(
+        &self,
+        group_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<String>> {
+        let _lock = self.write_lock.write().await;
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mock_rule_group WHERE id = ?1)",
+                params![group_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        if !exists {
+            return Err(MockproxyrsError::NotFound(format!(
+                "规则分组不存在: {}",
+                group_id
+            )));
+        }
+        let rule_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM mock_rule WHERE group_id = ?1")
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![group_id], |row| row.get(0))
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?
+        };
+        tx.execute(
+            "UPDATE mock_rule SET enabled = ?1 WHERE group_id = ?2",
+            params![enabled as i32, group_id],
+        )
+        .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        Ok(rule_ids)
+    }
+
+    async fn set_rules_enabled_by_service(
+        &self,
+        service_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<String>> {
+        let _lock = self.write_lock.write().await;
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mock_service WHERE id = ?1)",
+                params![service_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        if !exists {
+            return Err(MockproxyrsError::NotFound(format!(
+                "服务不存在: {}",
+                service_id
+            )));
+        }
+        let rule_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM mock_rule WHERE service_id = ?1")
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![service_id], |row| row.get(0))
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?
+        };
+        tx.execute(
+            "UPDATE mock_rule SET enabled = ?1 WHERE service_id = ?2",
+            params![enabled as i32, service_id],
+        )
+        .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        Ok(rule_ids)
+    }
+
+    async fn conflict_snapshot(&self, service_id: &str) -> Result<(Vec<RuleMeta>, Vec<RuleGroup>)> {
+        let mut conn = self.get_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mock_service WHERE id = ?1)",
+                params![service_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        if !exists {
+            return Err(MockproxyrsError::NotFound(format!(
+                "服务不存在: {}",
+                service_id
+            )));
+        }
+
+        let rules: Vec<RuleMeta> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, name, url_pattern, is_regex, method, enabled, group_id, created_at
+                     FROM mock_rule WHERE service_id = ?1 ORDER BY created_at DESC, id DESC",
+                )
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![service_id], |row| {
+                    let method: String = row.get(4)?;
+                    let is_regex: i32 = row.get(3)?;
+                    let enabled: i32 = row.get(5)?;
+                    Ok(RuleMeta {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        url_pattern: row.get(2)?,
+                        is_regex: is_regex != 0,
+                        method: Self::parse_method(&method),
+                        enabled: enabled != 0,
+                        group_id: row.get(6)?,
+                        created_at: row.get(7)?,
+                    })
+                })
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?
+        };
+        let groups: Vec<RuleGroup> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, service_id, name, created_at FROM mock_rule_group
+                     WHERE service_id = ?1 ORDER BY created_at DESC, rowid DESC",
+                )
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![service_id], |row| {
+                    Ok(RuleGroup {
+                        id: row.get(0)?,
+                        service_id: row.get(1)?,
+                        name: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                })
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MockproxyrsError::Database(e.to_string()))?
+        };
+        tx.commit()
+            .map_err(|e| MockproxyrsError::Database(e.to_string()))?;
+        Ok((rules, groups))
+    }
 }
 
 /// 行级写入的辅助函数与行映射
@@ -413,7 +945,8 @@ impl SqliteRepository {
     ///
     /// 列顺序须与 list_rules / get_rule 的 SELECT 一致：
     /// 0 id, 1 service_id, 2 url_pattern, 3 is_regex, 4 method, 5 enabled, 6 forward_and_record,
-    /// 7 mock_response, 8 delay_ms, 9 use_script, 10 selected_variant_id, 11 name
+    /// 7 mock_response, 8 delay_ms, 9 use_script, 10 selected_variant_id, 11 name,
+    /// 12 group_id, 13 created_at
     fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<MockRule> {
         let method: String = row.get(4)?;
         let is_regex: i32 = row.get(3)?;
@@ -423,6 +956,8 @@ impl SqliteRepository {
         Ok(MockRule {
             id: row.get(0)?,
             service_id: row.get(1)?,
+            group_id: row.get(12)?,
+            created_at: row.get(13)?,
             name: row.get(11)?,
             url_pattern: row.get(2)?,
             is_regex: is_regex != 0,
@@ -574,7 +1109,10 @@ mod tests {
         // Read
         let found = repo.get_rule("rule-1").await.unwrap();
         assert!(found.is_some());
-        assert_eq!(found.unwrap(), rule);
+        let mut expected = rule.clone();
+        expected.created_at = found.as_ref().unwrap().created_at;
+        assert!(expected.created_at > 0, "插入时由数据库分配 created_at");
+        assert_eq!(found.unwrap(), expected);
 
         // List by service
         let rules = repo.list_rules("service-1").await.unwrap();
@@ -1571,5 +2109,309 @@ mod tests {
         assert_eq!(rules[1].id, "rule-old");
 
         let _ = std::fs::remove_file(path);
+    }
+
+    async fn seed_service(repo: &SqliteRepository, id: &str) {
+        repo.save_service(&MockService::new(
+            id.into(),
+            "Test".into(),
+            "127.0.0.1:8080".into(),
+            "https://example.com".into(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    fn plain_rule(id: &str, service_id: &str, pattern: &str) -> MockRule {
+        MockRule::new(
+            id.into(),
+            service_id.into(),
+            pattern.into(),
+            false,
+            Method::Get,
+            true,
+            false,
+            "{}".into(),
+            None,
+            false,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_foreign_keys_pragma_is_explicitly_enabled() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        let conn = repo.get_conn().unwrap();
+        let enabled: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(enabled, 1, "每个池连接都应显式开启外键");
+    }
+
+    #[tokio::test]
+    async fn test_rule_group_crud_counts_and_membership() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        seed_service(&repo, "svc-g").await;
+        seed_service(&repo, "svc-other").await;
+
+        let g1 = repo
+            .create_rule_group(&RuleGroup::new(
+                "g1".into(),
+                "svc-g".into(),
+                Some("  登录  ".into()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(g1.name.as_deref(), Some("登录"));
+        assert_eq!((g1.rule_count, g1.enabled_count), (0, 0));
+        let g2 = repo
+            .create_rule_group(&RuleGroup::new(
+                "g2".into(),
+                "svc-g".into(),
+                Some("   ".into()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(g2.name, None, "空白名称归一为未命名");
+        assert!(g2.created_at > g1.created_at, "分组创建顺序单调递增");
+
+        let mut r1 = plain_rule("r1", "svc-g", "/a");
+        r1.group_id = Some("g1".into());
+        repo.save_rule(&r1).await.unwrap();
+        let mut r2 = plain_rule("r2", "svc-g", "/b");
+        r2.group_id = Some("g1".into());
+        r2.enabled = false;
+        repo.save_rule(&r2).await.unwrap();
+
+        let groups = repo.list_rule_groups("svc-g").await.unwrap();
+        assert_eq!(groups[0].id, "g2", "创建时间倒序，新建置顶");
+        let g1_summary = groups.iter().find(|g| g.id == "g1").unwrap();
+        assert_eq!(g1_summary.rule_count, 2);
+        assert_eq!(g1_summary.enabled_count, 1);
+
+        let renamed = repo.rename_rule_group("g1", Some("   ")).await.unwrap();
+        assert_eq!(renamed.name, None);
+        let renamed = repo
+            .rename_rule_group("g1", Some("登录接口"))
+            .await
+            .unwrap();
+        assert_eq!(renamed.name.as_deref(), Some("登录接口"));
+
+        // 更新已有规则不触碰分组归属
+        let mut r1_loaded = repo.get_rule("r1").await.unwrap().unwrap();
+        let original_created_at = r1_loaded.created_at;
+        r1_loaded.group_id = Some("g2".into());
+        r1_loaded.url_pattern = "/a2".into();
+        repo.save_rule(&r1_loaded).await.unwrap();
+        let after = repo.get_rule("r1").await.unwrap().unwrap();
+        assert_eq!(after.url_pattern, "/a2");
+        assert_eq!(
+            after.group_id.as_deref(),
+            Some("g1"),
+            "save_rule 更新不覆盖分组"
+        );
+        assert_eq!(after.created_at, original_created_at, "更新不改变创建顺序");
+
+        // set_rule_group 独立更新归属；跨服务分组拒绝
+        repo.set_rule_group("r1", Some("g2")).await.unwrap();
+        assert_eq!(
+            repo.get_rule("r1")
+                .await
+                .unwrap()
+                .unwrap()
+                .group_id
+                .as_deref(),
+            Some("g2")
+        );
+        repo.set_rule_group("r1", None).await.unwrap();
+        assert_eq!(repo.get_rule("r1").await.unwrap().unwrap().group_id, None);
+        let foreign_group = repo
+            .create_rule_group(&RuleGroup::new("gx".into(), "svc-other".into(), None))
+            .await
+            .unwrap();
+        let _ = foreign_group;
+        assert!(matches!(
+            repo.set_rule_group("r1", Some("gx")).await,
+            Err(MockproxyrsError::Validation(_))
+        ));
+        assert!(matches!(
+            repo.rename_rule_group("missing", None).await,
+            Err(MockproxyrsError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_delete_rule_group_preserve_and_delete_rules() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        seed_service(&repo, "svc-d").await;
+        repo.create_rule_group(&RuleGroup::new(
+            "g1".into(),
+            "svc-d".into(),
+            Some("组".into()),
+        ))
+        .await
+        .unwrap();
+        let mut r1 = plain_rule("r1", "svc-d", "/a");
+        r1.group_id = Some("g1".into());
+        repo.save_rule(&r1).await.unwrap();
+        repo.add_variant(&MockResponseVariant {
+            id: "v1".into(),
+            rule_id: "r1".into(),
+            name: "v".into(),
+            kind: ResponseKind::Static,
+            content: "{}".into(),
+        })
+        .await
+        .unwrap();
+
+        // 保留规则：组内规则移至未分组，变体保留
+        let (service_id, ids) = repo.delete_rule_group("g1", false).await.unwrap();
+        assert_eq!(service_id, "svc-d");
+        assert_eq!(ids, vec!["r1".to_string()]);
+        assert!(repo.get_rule_group("g1").await.unwrap().is_none());
+        let kept = repo.get_rule("r1").await.unwrap().unwrap();
+        assert_eq!(kept.group_id, None);
+        assert_eq!(kept.response_variants.len(), 1);
+
+        // 重建组并删除规则：规则与变体一并删除
+        repo.create_rule_group(&RuleGroup::new("g2".into(), "svc-d".into(), None))
+            .await
+            .unwrap();
+        repo.set_rule_group("r1", Some("g2")).await.unwrap();
+        let (_, ids) = repo.delete_rule_group("g2", true).await.unwrap();
+        assert_eq!(ids, vec!["r1".to_string()]);
+        assert!(repo.get_rule("r1").await.unwrap().is_none());
+        assert!(repo.get_rule_group("g2").await.unwrap().is_none());
+        let conn = repo.get_conn().unwrap();
+        let orphan_variants: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mock_response_variant WHERE rule_id = 'r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_variants, 0);
+        assert!(matches!(
+            repo.delete_rule_group("g2", false).await,
+            Err(MockproxyrsError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_clear_rules_preserves_groups_and_batch_enabled() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        seed_service(&repo, "svc-c").await;
+        repo.create_rule_group(&RuleGroup::new(
+            "g1".into(),
+            "svc-c".into(),
+            Some("组".into()),
+        ))
+        .await
+        .unwrap();
+        for (id, enabled) in [("r1", true), ("r2", false), ("r3", true)] {
+            let mut r = plain_rule(id, "svc-c", &format!("/{id}"));
+            r.enabled = enabled;
+            if id != "r3" {
+                r.group_id = Some("g1".into());
+            }
+            repo.save_rule(&r).await.unwrap();
+        }
+
+        let ids = repo.set_rules_enabled_by_group("g1", true).await.unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(
+            repo.get_rule("r3").await.unwrap().unwrap().enabled,
+            "r3 不在分组内，保持启用"
+        );
+        let ids = repo
+            .set_rules_enabled_by_service("svc-c", false)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 3);
+        for id in ["r1", "r2", "r3"] {
+            assert!(!repo.get_rule(id).await.unwrap().unwrap().enabled);
+        }
+
+        let deleted = repo.delete_rules_by_service("svc-c").await.unwrap();
+        assert_eq!(deleted.len(), 3);
+        assert!(repo.list_rules("svc-c").await.unwrap().is_empty());
+        assert_eq!(
+            repo.list_rule_groups("svc-c").await.unwrap().len(),
+            1,
+            "清空规则保留分组"
+        );
+        assert!(matches!(
+            repo.delete_rules_by_service("missing").await,
+            Err(MockproxyrsError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_conflict_snapshot_and_delete_service_single_transaction() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        seed_service(&repo, "svc-s").await;
+        repo.create_rule_group(&RuleGroup::new(
+            "g1".into(),
+            "svc-s".into(),
+            Some("组".into()),
+        ))
+        .await
+        .unwrap();
+        let mut r = plain_rule("r1", "svc-s", "/api/x");
+        r.group_id = Some("g1".into());
+        repo.save_rule(&r).await.unwrap();
+        repo.add_variant(&MockResponseVariant {
+            id: "v1".into(),
+            rule_id: "r1".into(),
+            name: "v".into(),
+            kind: ResponseKind::Static,
+            content: "{}".into(),
+        })
+        .await
+        .unwrap();
+
+        let (rules, groups) = repo.conflict_snapshot("svc-s").await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].group_id.as_deref(), Some("g1"));
+        assert_eq!(
+            rules[0].created_at,
+            repo.get_rule("r1").await.unwrap().unwrap().created_at
+        );
+        assert_eq!(groups.len(), 1);
+        assert!(matches!(
+            repo.conflict_snapshot("missing").await,
+            Err(MockproxyrsError::NotFound(_))
+        ));
+
+        repo.delete_service("svc-s").await.unwrap();
+        let conn = repo.get_conn().unwrap();
+        for (table, count) in [
+            ("mock_service", 0i64),
+            ("mock_rule", 0),
+            ("mock_rule_group", 0),
+            ("mock_response_variant", 0),
+        ] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(n, count, "删除服务后 {table} 无孤儿行");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_created_at_monotonic_across_rewind_and_reopen() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        seed_service(&repo, "svc-t").await;
+        let mut a = plain_rule("a", "svc-t", "/a");
+        a.created_at = 9_999_999_999_999; // 模拟未来时钟/旧数据的大值
+        repo.save_rule(&a).await.unwrap();
+        let b = plain_rule("b", "svc-t", "/b");
+        repo.save_rule(&b).await.unwrap();
+        let stored_a = repo.get_rule("a").await.unwrap().unwrap();
+        let stored_b = repo.get_rule("b").await.unwrap().unwrap();
+        // 插入分配不采用调用方传入的 created_at，而是 max(now, MAX+1)
+        assert!(stored_a.created_at > 0);
+        assert!(stored_b.created_at > stored_a.created_at);
     }
 }

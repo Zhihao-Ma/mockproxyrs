@@ -27,6 +27,14 @@
 //! - 精确匹配使用 HashMap 快速查找，O(1) 时间复杂度
 //! - 正则匹配需要遍历，O(n) 时间复杂度
 //!
+//! # 确定性优先级（D12）
+//!
+//! - 只有已启用规则参与匹配；
+//! - 同 key 的重复精确规则、多条同时命中的正则规则，统一按
+//!   `(created_at DESC, id DESC)` 取较新者；
+//! - 整体顺序：精确 path 具体方法 → 精确 path ALL → 精确完整 URL 具体方法 →
+//!   精确完整 URL ALL → 正则按上述优先级命中即停。
+//!
 //! # 示例
 //!
 //! - `/api/users` + GET (is_regex=false) 精确匹配 GET `/api/users`
@@ -42,6 +50,8 @@ use crate::domain::{Method, MockRule};
 pub struct CompiledRule {
     /// 原始规则引用的 ID
     pub rule_id: String,
+    /// 规则自身的方法约束（ALL 或具体方法）
+    pub method: Method,
     /// 编译后的正则表达式（仅当 is_regex=true 时有效）
     pub regex: Option<Regex>,
 }
@@ -49,14 +59,21 @@ pub struct CompiledRule {
 /// 规则匹配器
 ///
 /// 维护两个索引：
-/// - `exact_match_map`: 精确匹配的 URL -> 规则 ID 映射
-/// - `regex_rules`: 正则匹配规则列表
+/// - `exact_match_map`: `(url, method)` -> 规则 ID；重复 key 保留优先级最高者
+/// - `regex_rules`: 正则匹配规则列表，按确定性优先级排序
 #[derive(Debug, Clone, Default)]
 pub struct RuleMatcher {
-    /// 精确匹配映射：URL -> (规则ID, 方法)
+    /// 精确匹配映射：(URL, 方法) -> 规则ID
     pub exact_match_map: HashMap<(String, String), String>,
-    /// 正则匹配规则列表
-    pub regex_rules: HashMap<(String, String), CompiledRule>,
+    /// 正则匹配规则列表（已按 `(created_at DESC, id DESC)` 排序）
+    pub regex_rules: Vec<CompiledRule>,
+}
+
+/// 规则优先级：较新者（created_at 更大，tie 时 id 更大）在前
+fn cmp_priority(a: &MockRule, b: &MockRule) -> std::cmp::Ordering {
+    b.created_at
+        .cmp(&a.created_at)
+        .then_with(|| b.id.cmp(&a.id))
 }
 
 impl RuleMatcher {
@@ -67,33 +84,29 @@ impl RuleMatcher {
 
     /// 从规则列表构建匹配器索引
     ///
-    /// # Arguments
-    /// * `rules` - 规则列表
-    ///
-    /// # Returns
-    /// 构建好的匹配器，包含精确匹配 HashMap 和正则匹配列表
+    /// 只有 `enabled == true` 的规则进入索引；重复精确 key 取优先级最高者；
+    /// 正则规则按同一优先级排序，保证命中结果确定。
     pub fn build(rules: &HashMap<String, MockRule>) -> Self {
-        let mut exact_match_map = HashMap::new();
-        let mut regex_rules = HashMap::new();
+        let mut ordered: Vec<&MockRule> = rules.values().filter(|r| r.enabled).collect();
+        ordered.sort_by(|a, b| cmp_priority(a, b));
 
-        for rule in rules.values() {
+        let mut exact_match_map = HashMap::new();
+        let mut regex_rules = Vec::new();
+
+        for rule in ordered {
             if rule.is_regex {
-                // 正则匹配规则
                 if let Ok(regex) = Regex::new(&rule.url_pattern) {
-                    regex_rules.insert(
-                        (rule.url_pattern.clone(), rule.method.to_string()),
-                        CompiledRule {
-                            rule_id: rule.id.clone(),
-                            regex: Some(regex),
-                        },
-                    );
+                    regex_rules.push(CompiledRule {
+                        rule_id: rule.id.clone(),
+                        method: rule.method,
+                        regex: Some(regex),
+                    });
                 }
             } else {
-                // 精确匹配规则
-                exact_match_map.insert(
-                    (rule.url_pattern.clone(), rule.method.to_string()),
-                    rule.id.clone(),
-                );
+                // 已按优先级降序排序，首次写入即为赢家
+                exact_match_map
+                    .entry((rule.url_pattern.clone(), rule.method.to_string()))
+                    .or_insert_with(|| rule.id.clone());
             }
         }
 
@@ -115,7 +128,7 @@ impl RuleMatcher {
     ///
     /// # 匹配顺序
     /// 1. 先尝试精确匹配（HashMap O(1) 查找）
-    /// 2. 再尝试正则匹配（遍历 O(n)）
+    /// 2. 再尝试正则匹配（按确定性顺序遍历）
     pub fn match_rule<'a>(
         &self,
         method: &str,
@@ -137,6 +150,7 @@ impl RuleMatcher {
         };
         if let Some(rule_id) = rule_opt
             && let Some(rule) = rules.get(rule_id)
+            && rule.enabled
         {
             return Some(rule);
         }
@@ -153,15 +167,16 @@ impl RuleMatcher {
             };
             if let Some(rule_id) = rule_opt
                 && let Some(rule) = rules.get(rule_id)
+                && rule.enabled
             {
                 return Some(rule);
             }
         }
 
-        // 2. 再尝试正则匹配
-        for compiled in self.regex_rules.values() {
+        // 2. 再尝试正则匹配（列表已按优先级排序）
+        for compiled in &self.regex_rules {
             if let Some(rule) = rules.get(&compiled.rule_id) {
-                if !rule.method.matches(method) {
+                if !rule.enabled || !compiled.method.matches(method) {
                     continue;
                 }
 
@@ -280,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn test_disabled_rule() {
+    fn test_disabled_rule_is_skipped() {
         let mut rules = HashMap::new();
         rules.insert(
             "rule-1".to_string(),
@@ -290,7 +305,43 @@ mod tests {
         let matcher = RuleMatcher::build(&rules);
 
         let result = matcher.match_rule("GET", "/api/users", &rules);
-        assert!(result.is_some());
+        assert!(result.is_none(), "未启用规则不参与匹配");
+    }
+
+    #[test]
+    fn test_exact_duplicate_newest_wins() {
+        let mut rules = HashMap::new();
+        let mut old = create_rule("rule-old", "/api/users", false, Method::Get, true);
+        old.created_at = 100;
+        let mut new = create_rule("rule-new", "/api/users", false, Method::Get, true);
+        new.created_at = 200;
+        rules.insert(old.id.clone(), old);
+        rules.insert(new.id.clone(), new);
+
+        let matcher = RuleMatcher::build(&rules);
+        let matched = matcher.match_rule("GET", "/api/users", &rules).unwrap();
+        assert_eq!(matched.id, "rule-new");
+    }
+
+    #[test]
+    fn test_regex_overlap_newest_wins_and_disabled_skipped() {
+        let mut rules = HashMap::new();
+        let mut a = create_rule("rule-a", r"/api/.*", true, Method::Get, true);
+        a.created_at = 100;
+        let mut b = create_rule("rule-b", r"/api/users", true, Method::Get, true);
+        b.created_at = 200;
+        let mut disabled = create_rule("rule-disabled", r"/api/.*", true, Method::Get, false);
+        disabled.created_at = 300;
+        rules.insert(a.id.clone(), a);
+        rules.insert(b.id.clone(), b);
+        rules.insert(disabled.id.clone(), disabled);
+
+        let matcher = RuleMatcher::build(&rules);
+        assert_eq!(
+            matcher.match_rule("GET", "/api/users", &rules).unwrap().id,
+            "rule-b",
+            "多条正则命中时较新者胜，禁用规则不参与"
+        );
     }
 
     #[test]

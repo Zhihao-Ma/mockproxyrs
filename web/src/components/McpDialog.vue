@@ -111,7 +111,7 @@ async function copy(text: string) {
             :step="1"
             controls-position="right"
             :disabled="store.running"
-            placeholder="27120"
+            :placeholder="String(store.defaultPort)"
           />
           <span v-if="store.running" class="mcp-hint">停止后可修改端口</span>
         </el-form-item>

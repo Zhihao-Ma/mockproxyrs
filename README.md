@@ -194,6 +194,7 @@ Vue 3 单页应用：
 
 ### Mock 规则
 接口名称：可选，仅用于规则列表与规则卡的展示，不参与匹配；留空则显示 URL。右键规则列表项或收起态规则卡可重命名，展开态规则卡内也有「接口名称」输入框
+规则分组：规则列表标题右侧 `+` 新建分组，支持拖拽规则进/出分组、右键重命名或移动分组、删除分组时可选择保留规则或同时删除组内规则；Mock 规则页按分组展示，支持「展示全部 / 仅展示当前分组」筛选、分组三态批量启用与已启用规则冲突提示定位
 启用：是否启用规则，启用状态将返回mock响应，未启用直接请求目标地址并返回
 转发并记录：启用状态下，开关打开将请求目标地址并记录真实响应然后返回mock响应
 方法：请求方法get、post等
@@ -219,9 +220,9 @@ mock响应：启用状态将返回mock响应
 Mock 规则的 URL 匹配语义（按优先级，命中即停）：
 1. 非正则：请求 **path**（`?` 之前）与 urlPattern **完全相等**（不是前缀匹配，`/api/users` 不会命中 `/api/users/123`）；同一 urlPattern 下精确方法优先于 ALL
 2. 非正则：含 query 的**完整 URL** 与 urlPattern 完全相等（如 `/api/users?id=1`）；精确方法优先于 ALL
-3. 正则：对 path 做**部分匹配**（不锚定首尾，`/api/users` 会命中 `/api/users/123` 和 `/api/users-admin`，要全路径匹配请写 `^...$`）；多条正则同时命中时取哪条**不确定**，请让正则互不重叠
+3. 正则：对 path 做**部分匹配**（不锚定首尾，`/api/users` 会命中 `/api/users/123` 和 `/api/users-admin`，要全路径匹配请写 `^...$`）
 
-注意：`enabled=false` 的规则**仍参与匹配**并会遮住后面的规则，只是命中后按透传处理。同一 urlPattern + method 的两条精确规则，后保存的覆盖先保存的。
+确定性优先级：同一 urlPattern + method 的重复精确规则、多条同时命中的正则规则，统一按创建时间较新者生效（`createdAt` 大者胜，并列时 `id` 大者胜）；修改规则字段不改变 `createdAt`。`enabled=false` 的规则**不参与匹配**（既不命中也不遮挡其它规则）。
 
 ### 网络监控
 录制功能将记录经过代理服务的真实响应以及mock响应。
@@ -233,16 +234,18 @@ Mock 规则的 URL 匹配语义（按优先级，命中即停）：
 桌面应用内置 MCP（Model Context Protocol）服务器，AI 客户端接入后可直接查询服务、对规则和响应集增删改查；
 变更与界面上操作完全等价，对运行中的代理服务即时生效。
 
-在侧边栏底部点击「MCP」打开配置面板：设置端口（默认 27120）、启动/停止服务器、设置是否随应用自动启动，并复制客户端配置：
+在侧边栏底部点击「MCP」打开配置面板：设置端口、启动/停止服务器、设置是否随应用自动启动，并复制客户端配置：
 
-- **HTTP（推荐）**：适用于支持 Streamable HTTP 传输的客户端（如 Claude Code、Cursor），直连 `http://127.0.0.1:27120/mcp`
+- **HTTP（推荐）**：适用于支持 Streamable HTTP 传输的客户端（如 Claude Code、Cursor），直连 `http://127.0.0.1:<端口>/mcp`（release 默认 27120，dev 构建默认 27121，二者隔离以防同时运行时端口冲突）
 - **stdio（桥接）**：适用于只支持子进程方式拉起服务器的客户端。先构建桥接程序 `cargo build -p mockproxyrs-mcp`，
-  客户端配置中的 `command` 指向产物路径 `target/debug/mockproxyrs-mcp`，它会将 stdio 的 JSON-RPC 转发到桌面应用的 HTTP 端点
+  客户端配置中的 `command` 指向产物路径 `target/debug/mockproxyrs-mcp`，它会将 stdio 的 JSON-RPC 转发到桌面应用的 HTTP 端点（debug 构建同步默认 27121）
 
-两种方式都要求桌面应用处于运行状态且已启动 MCP 服务器；服务器仅监听本机回环地址。
+两种方式都要求桌面应用处于运行状态且已启动 MCP 服务器；服务器仅监听本机回环地址。桌面应用为单实例运行（重复启动会激活已有窗口），关闭主窗口即退出并释放 MCP/代理端口。
 
 可用工具：`list_services`、`list_rules`、`get_rule`、`create_rule`、`update_rule`、`set_rule_enabled`、`delete_rule`、
-`list_response_variants`、`add_response_variant`、`select_response_variant`、`delete_response_variant`。
+`list_response_variants`、`add_response_variant`、`select_response_variant`、`delete_response_variant`，
+以及规则分组与批量操作：`list_rule_groups`、`create_rule_group`、`rename_rule_group`、`delete_rule_group`、`set_rule_group`、`set_rule_group_enabled`、`set_service_rules_enabled`、`list_rule_conflicts`。
+规则支持 `groupId` 归属与 `createdAt`；界面与 MCP 的能力保持一致（含删除分组时可选保留/连带删除规则）。
 
 ## 开发指南
 

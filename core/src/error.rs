@@ -51,6 +51,10 @@ pub enum MockproxyrsError {
     #[error("Already exists: {0}")]
     AlreadyExists(String),
 
+    /// 业务校验失败（参数或关联关系不合法）
+    #[error("Validation error: {0}")]
+    Validation(String),
+
     /// 服务未运行
     #[error("Service not running: {0}")]
     ServiceNotRunning(String),

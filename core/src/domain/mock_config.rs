@@ -153,12 +153,71 @@ impl std::fmt::Display for Method {
     }
 }
 
+/// 规则分组（服务内规则的命名容器）
+///
+/// 分组只用于组织与展示，不影响规则匹配优先级。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleGroup {
+    pub id: String,
+    pub service_id: String,
+    /// 分组名称：trim 后为空归一为 None（展示「未命名分组」）
+    pub name: Option<String>,
+    /// 创建时间（毫秒时间戳，由仓库插入时分配）
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+impl RuleGroup {
+    pub fn new(id: String, service_id: String, name: Option<String>) -> Self {
+        Self {
+            id,
+            service_id,
+            name: normalize_group_name(name),
+            created_at: 0,
+        }
+    }
+}
+
+/// 分组摘要（带规则/启用计数，供列表、事件与 MCP 返回）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleGroupSummary {
+    pub id: String,
+    pub service_id: String,
+    pub name: Option<String>,
+    pub created_at: i64,
+    pub rule_count: i64,
+    pub enabled_count: i64,
+}
+
+/// 删除分组的结果（IPC 命令与事件共用同一结构）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleGroupDeleteResult {
+    pub group_id: String,
+    pub service_id: String,
+    pub delete_rules: bool,
+    pub rule_ids: Vec<String>,
+}
+
+/// 分组名归一：trim 后为空视为未命名（None）
+pub fn normalize_group_name(name: Option<String>) -> Option<String> {
+    name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 /// Mock 规则
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MockRule {
     pub id: String,
     pub service_id: String,
+    /// 所属规则分组 ID；None 表示未分组
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// 创建顺序时间戳（由仓库插入事务分配；更新不变）
+    #[serde(default)]
+    pub created_at: i64,
     /// 规则名称：仅作展示标签，不参与匹配；None 表示未命名（展示时回退到 url_pattern）
     #[serde(default)]
     pub name: Option<String>,
@@ -194,6 +253,9 @@ pub struct MockRule {
 pub struct MockRuleDTO {
     pub id: Option<String>,
     pub service_id: Option<String>,
+    /// 创建时归属的分组（仅 add_rule 创建使用）
+    #[serde(default)]
+    pub group_id: Option<String>,
     /// 规则名称（仅作展示标签）；空白视为未命名
     #[serde(default)]
     pub name: Option<String>,
@@ -262,6 +324,8 @@ impl MockRule {
         Self {
             id,
             service_id,
+            group_id: None,
+            created_at: 0,
             name: None,
             url_pattern,
             is_regex,

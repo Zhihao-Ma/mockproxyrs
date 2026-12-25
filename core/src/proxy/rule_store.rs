@@ -28,7 +28,11 @@ use log::error;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::domain::{MockResponseVariant, MockRule, MockService, ResponseKind};
+use crate::conflict::{ConflictReport, analyze_rule_conflicts};
+use crate::domain::{
+    MockResponseVariant, MockRule, MockService, ResponseKind, RuleGroup, RuleGroupDeleteResult,
+    RuleGroupSummary,
+};
 use crate::error::{MockproxyrsError, Result};
 use crate::event::{RuleChangeEmitter, RuleChangeEvent};
 use crate::proxy::ProxyServer;
@@ -81,6 +85,181 @@ impl RuleStore {
     /// 获取服务的所有规则
     pub async fn list_rules(&self, service_id: &str) -> Result<Vec<MockRule>> {
         self.repository.list_rules(service_id).await
+    }
+
+    // ==================== 规则分组 ====================
+
+    pub async fn list_rule_groups(&self, service_id: &str) -> Result<Vec<RuleGroupSummary>> {
+        self.repository.list_rule_groups(service_id).await
+    }
+
+    pub async fn get_rule_group(&self, id: &str) -> Result<RuleGroup> {
+        self.repository
+            .get_rule_group(id)
+            .await?
+            .ok_or_else(|| MockproxyrsError::NotFound(format!("规则分组不存在: {}", id)))
+    }
+
+    /// 新建分组（服务不存在由仓库返回 NotFound）并推送 ruleGroupCreated
+    pub async fn create_rule_group(
+        &self,
+        service_id: &str,
+        name: Option<String>,
+    ) -> Result<RuleGroupSummary> {
+        let group = RuleGroup::new(Uuid::new_v4().to_string(), service_id.to_string(), name);
+        let summary = self.repository.create_rule_group(&group).await?;
+        self.emit(RuleChangeEvent::RuleGroupCreated {
+            group: summary.clone(),
+        })
+        .await;
+        Ok(summary)
+    }
+
+    /// 重命名分组并推送 ruleGroupUpdated
+    pub async fn rename_rule_group(
+        &self,
+        id: &str,
+        name: Option<String>,
+    ) -> Result<RuleGroupSummary> {
+        let summary = self
+            .repository
+            .rename_rule_group(id, name.as_deref())
+            .await?;
+        self.emit(RuleChangeEvent::RuleGroupUpdated {
+            group: summary.clone(),
+        })
+        .await;
+        Ok(summary)
+    }
+
+    /// 删除分组：单事务落库 → 同步运行中代理（清空归属或批量删规则）→ 发一条事件
+    pub async fn delete_rule_group(
+        &self,
+        id: &str,
+        delete_rules: bool,
+    ) -> Result<RuleGroupDeleteResult> {
+        let (service_id, rule_ids) = self.repository.delete_rule_group(id, delete_rules).await?;
+
+        let services = self.services.read().await;
+        if let Some(running) = services.get(&service_id) {
+            if delete_rules {
+                running.remove_rules(&rule_ids).await;
+            } else {
+                for rule_id in &rule_ids {
+                    running.set_rule_group_metadata(rule_id, None).await;
+                }
+            }
+        }
+        drop(services);
+
+        let result = RuleGroupDeleteResult {
+            group_id: id.to_string(),
+            service_id,
+            delete_rules,
+            rule_ids,
+        };
+        self.emit(RuleChangeEvent::RuleGroupDeleted {
+            group_id: result.group_id.clone(),
+            service_id: result.service_id.clone(),
+            delete_rules: result.delete_rules,
+            rule_ids: result.rule_ids.clone(),
+        })
+        .await;
+        Ok(result)
+    }
+
+    /// 修改规则归属；只更新内存规则元数据（不重建匹配器）并推送 Updated
+    pub async fn set_rule_group(&self, rule_id: &str, group_id: Option<&str>) -> Result<MockRule> {
+        self.repository.set_rule_group(rule_id, group_id).await?;
+        let rule = self.get_rule(rule_id).await?;
+
+        let services = self.services.read().await;
+        if let Some(running) = services.get(&rule.service_id) {
+            running
+                .set_rule_group_metadata(&rule.id, rule.group_id.as_deref())
+                .await;
+        }
+        drop(services);
+
+        self.emit(RuleChangeEvent::Updated { rule: rule.clone() })
+            .await;
+        Ok(rule)
+    }
+
+    /// 批量启用/禁用分组内全部规则：单事务 + 一次匹配器重建 + 一条轻量事件
+    pub async fn set_group_rules_enabled(
+        &self,
+        group_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<String>> {
+        let group = self.get_rule_group(group_id).await?;
+        let rule_ids = self
+            .repository
+            .set_rules_enabled_by_group(group_id, enabled)
+            .await?;
+        if rule_ids.is_empty() {
+            return Ok(rule_ids);
+        }
+        let services = self.services.read().await;
+        if let Some(running) = services.get(&group.service_id) {
+            running.set_rules_enabled_batch(&rule_ids, enabled).await;
+        }
+        drop(services);
+        self.emit(RuleChangeEvent::BatchEnabled {
+            service_id: group.service_id,
+            rule_ids: rule_ids.clone(),
+            enabled,
+        })
+        .await;
+        Ok(rule_ids)
+    }
+
+    /// 批量启用/禁用服务全部规则（不受 UI 筛选影响）
+    pub async fn set_service_rules_enabled(
+        &self,
+        service_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<String>> {
+        let rule_ids = self
+            .repository
+            .set_rules_enabled_by_service(service_id, enabled)
+            .await?;
+        if rule_ids.is_empty() {
+            return Ok(rule_ids);
+        }
+        let services = self.services.read().await;
+        if let Some(running) = services.get(service_id) {
+            running.set_rules_enabled_batch(&rule_ids, enabled).await;
+        }
+        drop(services);
+        self.emit(RuleChangeEvent::BatchEnabled {
+            service_id: service_id.to_string(),
+            rule_ids: rule_ids.clone(),
+            enabled,
+        })
+        .await;
+        Ok(rule_ids)
+    }
+
+    /// 清空服务规则（保留分组）：批量路径 + 一条轻量 rulesCleared 事件
+    pub async fn delete_rules_by_service(&self, service_id: &str) -> Result<Vec<String>> {
+        let rule_ids = self.repository.delete_rules_by_service(service_id).await?;
+        let services = self.services.read().await;
+        if let Some(running) = services.get(service_id) {
+            running.delete_all_rules().await;
+        }
+        drop(services);
+        self.emit(RuleChangeEvent::RulesCleared {
+            service_id: service_id.to_string(),
+        })
+        .await;
+        Ok(rule_ids)
+    }
+
+    /// 分析服务内已启用规则冲突（服务不存在返回 NotFound）
+    pub async fn analyze_rule_conflicts(&self, service_id: &str) -> Result<ConflictReport> {
+        let (rules, groups) = self.repository.conflict_snapshot(service_id).await?;
+        Ok(analyze_rule_conflicts(service_id, &rules, &groups))
     }
 
     /// 根据 ID 获取规则，不存在时返回 [`MockproxyrsError::NotFound`]
@@ -345,12 +524,14 @@ mod tests {
         let (store, repo, server, events) = setup().await;
         let rule = sample_rule("r1", SERVICE_ID, "/api/x");
         let saved = store.save_rule(rule.clone()).await.unwrap();
-
-        assert_eq!(saved, rule);
-        assert_eq!(repo.get_rule("r1").await.unwrap(), Some(rule.clone()));
+        let mut expected = rule.clone();
+        expected.created_at = saved.created_at;
+        assert!(saved.created_at > 0);
+        assert_eq!(saved, expected);
+        assert_eq!(repo.get_rule("r1").await.unwrap(), Some(expected.clone()));
         assert_eq!(
             server.rules.read().await.get("r1"),
-            Some(&rule),
+            Some(&expected),
             "规则表已同步"
         );
         assert_eq!(
@@ -361,7 +542,9 @@ mod tests {
         let pushed = take_events(&events);
         assert_eq!(
             pushed,
-            vec![RuleChangeEvent::Updated { rule: rule.clone() }],
+            vec![RuleChangeEvent::Updated {
+                rule: expected.clone()
+            }],
             "新增后推送 Updated 事件"
         );
 
@@ -578,5 +761,152 @@ mod tests {
         assert!(!store.is_service_running("svc-2").await);
         assert!(store.is_service_running(SERVICE_ID).await);
         assert_eq!(take_events(&events).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_group_lifecycle_events_and_runtime_sync() {
+        let (store, repo, server, events) = setup().await;
+        let group = store
+            .create_rule_group(SERVICE_ID, Some("登录".into()))
+            .await
+            .unwrap();
+        assert_eq!(group.rule_count, 0);
+        assert!(matches!(
+            take_events(&events).as_slice(),
+            [RuleChangeEvent::RuleGroupCreated { group: created }] if created.id == group.id
+        ));
+
+        let renamed = store
+            .rename_rule_group(&group.id, Some("登录接口".into()))
+            .await
+            .unwrap();
+        assert_eq!(renamed.name.as_deref(), Some("登录接口"));
+        assert!(matches!(
+            take_events(&events).as_slice(),
+            [RuleChangeEvent::RuleGroupUpdated { .. }]
+        ));
+
+        let mut rule = sample_rule("r1", SERVICE_ID, "/api/login");
+        rule.group_id = Some(group.id.clone());
+        store.save_rule(rule).await.unwrap();
+        take_events(&events);
+
+        // 移动分组：仅更新运行中元数据，不重建匹配器（仍命中）并推送 Updated
+        let moved = store.set_rule_group("r1", None).await.unwrap();
+        assert_eq!(moved.group_id, None);
+        assert_eq!(server.rules.read().await.get("r1").unwrap().group_id, None);
+        assert_eq!(
+            matched_id(&server, "/api/login").await.as_deref(),
+            Some("r1")
+        );
+        assert!(matches!(
+            take_events(&events).as_slice(),
+            [RuleChangeEvent::Updated { rule }] if rule.group_id.is_none()
+        ));
+
+        // 删除分组（保留规则）：一条 ruleGroupDeleted，规则仍在且归属为空
+        let deleted = store.delete_rule_group(&group.id, false).await.unwrap();
+        assert_eq!(deleted.rule_ids.len(), 0);
+        assert!(repo.get_rule("r1").await.unwrap().is_some());
+        assert!(matches!(
+            take_events(&events).as_slice(),
+            [RuleChangeEvent::RuleGroupDeleted {
+                delete_rules: false,
+                ..
+            }]
+        ));
+
+        // 重新建组并把规则放入后，删除分组并删除规则：运行中同步移除
+        let g2 = store.create_rule_group(SERVICE_ID, None).await.unwrap();
+        store.set_rule_group("r1", Some(&g2.id)).await.unwrap();
+        take_events(&events);
+        let result = store.delete_rule_group(&g2.id, true).await.unwrap();
+        assert_eq!(result.rule_ids, vec!["r1".to_string()]);
+        assert!(repo.get_rule("r1").await.unwrap().is_none());
+        assert!(server.rules.read().await.get("r1").is_none());
+        assert_eq!(matched_id(&server, "/api/login").await, None);
+        assert!(matches!(
+            take_events(&events).as_slice(),
+            [RuleChangeEvent::RuleGroupDeleted { delete_rules: true, rule_ids, .. }]
+                if rule_ids == &vec!["r1".to_string()]
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_batch_enable_is_single_event_and_clear_keeps_groups() {
+        let (store, repo, server, events) = setup().await;
+        let group = store
+            .create_rule_group(SERVICE_ID, Some("组".into()))
+            .await
+            .unwrap();
+        for (id, pattern) in [("r1", "/api/a"), ("r2", "/api/b")] {
+            let mut rule = sample_rule(id, SERVICE_ID, pattern);
+            rule.group_id = Some(group.id.clone());
+            store.save_rule(rule).await.unwrap();
+        }
+        store
+            .save_rule(sample_rule("r3", SERVICE_ID, "/api/c"))
+            .await
+            .unwrap();
+        take_events(&events);
+        assert!(matched_id(&server, "/api/a").await.is_some());
+
+        let ids = store
+            .set_group_rules_enabled(&group.id, false)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        let pushed = take_events(&events);
+        assert_eq!(pushed.len(), 1, "批量启停只推送一条事件");
+        assert!(matches!(
+            &pushed[0],
+            RuleChangeEvent::BatchEnabled { service_id, enabled: false, rule_ids, .. }
+                if service_id == SERVICE_ID && rule_ids.len() == 2
+        ));
+        assert_eq!(matched_id(&server, "/api/a").await, None, "禁用后不再命中");
+        assert!(
+            matched_id(&server, "/api/c").await.is_some(),
+            "未在分组内的规则不受影响"
+        );
+
+        let ids = store
+            .set_service_rules_enabled(SERVICE_ID, false)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(take_events(&events).len(), 1);
+        assert_eq!(matched_id(&server, "/api/c").await, None);
+
+        // 清空规则：运行中清空、事件 rulesCleared、分组保留
+        let cleared = store.delete_rules_by_service(SERVICE_ID).await.unwrap();
+        assert_eq!(cleared.len(), 3);
+        assert!(server.rules.read().await.is_empty());
+        assert_eq!(repo.list_rule_groups(SERVICE_ID).await.unwrap().len(), 1);
+        assert!(matches!(
+            take_events(&events).as_slice(),
+            [RuleChangeEvent::RulesCleared { service_id }] if service_id == SERVICE_ID
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_analyze_rule_conflicts_via_store() {
+        let (store, _, _, _) = setup().await;
+        store
+            .save_rule(sample_rule("r1", SERVICE_ID, "/api/x"))
+            .await
+            .unwrap();
+        store
+            .save_rule(sample_rule("r2", SERVICE_ID, "/api/x"))
+            .await
+            .unwrap();
+        let report = store.analyze_rule_conflicts(SERVICE_ID).await.unwrap();
+        assert_eq!(report.service_id, SERVICE_ID);
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.conflicts[0].rules.len(), 2);
+        assert!(report.conflicts[0].win_rule_id.is_some());
+        assert!(matches!(
+            store.analyze_rule_conflicts("missing").await,
+            Err(MockproxyrsError::NotFound(_))
+        ));
     }
 }

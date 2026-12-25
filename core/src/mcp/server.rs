@@ -38,8 +38,9 @@ use crate::error::{MockproxyrsError, Result};
 use super::protocol::handle_message;
 use super::tools::McpTools;
 
-/// 默认监听端口
-pub const DEFAULT_MCP_PORT: u16 = 27120;
+/// 默认监听端口：dev 构建与已安装的 release 隔离，便于同时运行；
+/// 前端 `web/src/stores/mcp.ts` 与 `mcp-bridge` 共用这一约定。
+pub const DEFAULT_MCP_PORT: u16 = if cfg!(debug_assertions) { 27121 } else { 27120 };
 
 /// 单条请求体大小上限（规则可能携带较大的 mock 响应体）
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;

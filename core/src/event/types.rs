@@ -14,7 +14,7 @@
 
 //! 事件发射器类型定义
 
-use crate::domain::{MockRule, ResponseEvent};
+use crate::domain::{MockRule, ResponseEvent, RuleGroupSummary};
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
@@ -64,6 +64,30 @@ pub enum RuleChangeEvent {
     /// 服务启动或停止
     #[serde(rename_all = "camelCase")]
     ServiceRunning { service_id: String, running: bool },
+    /// 批量启用/禁用（分组或服务全部）：轻量补丁，不携带完整规则
+    #[serde(rename_all = "camelCase")]
+    BatchEnabled {
+        service_id: String,
+        rule_ids: Vec<String>,
+        enabled: bool,
+    },
+    /// 清空服务规则（保留分组）
+    #[serde(rename_all = "camelCase")]
+    RulesCleared { service_id: String },
+    /// 新建分组
+    #[serde(rename_all = "camelCase")]
+    RuleGroupCreated { group: RuleGroupSummary },
+    /// 重命名分组
+    #[serde(rename_all = "camelCase")]
+    RuleGroupUpdated { group: RuleGroupSummary },
+    /// 删除分组（两种语义共用）；`delete_rules=true` 时 `rule_ids` 为被删规则
+    #[serde(rename_all = "camelCase")]
+    RuleGroupDeleted {
+        group_id: String,
+        service_id: String,
+        delete_rules: bool,
+        rule_ids: Vec<String>,
+    },
 }
 
 /// 规则变更事件发射器 trait
