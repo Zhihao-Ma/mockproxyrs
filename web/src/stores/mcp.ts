@@ -26,9 +26,10 @@ import { computed, reactive, ref, watch } from "vue";
 import { getMcpStatus, startMcpServer, stopMcpServer } from "@/api";
 import type { McpStatus } from "@/types";
 
-const PREFS_KEY = "mockproxyrs:mcp";
-/** 与后端 DEFAULT_MCP_PORT 一致 */
-const DEFAULT_PORT = 27120;
+// dev 构建使用独立 key 与端口，不读取旧 key 中可能保存的 27120，避免与已安装 release 冲突
+const PREFS_KEY = import.meta.env.DEV ? "mockproxyrs:mcp:dev" : "mockproxyrs:mcp";
+/** 与后端 DEFAULT_MCP_PORT 一致：dev 27121 / release 27120 */
+const DEFAULT_PORT = import.meta.env.DEV ? 27121 : 27120;
 
 interface McpPrefs {
   port: number;
@@ -96,6 +97,7 @@ export const useMcpStore = defineStore("mcp", () => {
 
   return {
     prefs,
+    defaultPort: DEFAULT_PORT,
     status,
     running,
     dialogVisible,

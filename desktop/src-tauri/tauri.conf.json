@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "mockproxyrs",
         "width": 1000,
         "height": 600

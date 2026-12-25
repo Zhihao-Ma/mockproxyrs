@@ -19,8 +19,7 @@ use crate::domain::{MockRule, MockService, ResponseEvent, ResponseKind};
 use crate::error::{MockproxyrsError, Result};
 use crate::event::EventEmitter;
 use crate::mock::{RequestContext, ScriptEngine, ScriptMockResponse, execute_script};
-use crate::proxy::{CompiledRule, RuleMatcher, UpstreamClient};
-use regex::Regex;
+use crate::proxy::{RuleMatcher, UpstreamClient};
 
 type HttpBody = BoxBody<Bytes, hyper::Error>;
 
@@ -150,94 +149,93 @@ impl ProxyServer {
 }
 
 /// 对外暴露的命令实现
+///
+/// 锁顺序固定为 `rules` → `matcher`（与请求处理一致）；重建匹配器时始终在持有
+/// `rules.write()` 后整体替换 matcher，不再做容易残留旧 key 的增量维护。
 impl ProxyServer {
-    pub async fn add_rule(&self, rule: MockRule) {
-        let mut rules = self.rules.write().await;
-        let mut matcher = self.matcher.write().await;
-        if rule.is_regex {
-            if let Ok(regex) = Regex::new(&rule.url_pattern) {
-                matcher.regex_rules.insert(
-                    (rule.url_pattern.clone(), rule.method.to_string()),
-                    CompiledRule {
-                        rule_id: rule.id.clone(),
-                        regex: Some(regex),
-                    },
-                );
-            }
-        } else {
-            matcher.exact_match_map.insert(
-                (rule.url_pattern.clone(), rule.method.to_string()),
-                rule.id.clone(),
-            );
-        }
-        rules.insert(rule.id.clone(), rule);
+    async fn replace_matcher(&self, rules: &HashMap<String, MockRule>) {
+        let rebuilt = RuleMatcher::build(rules);
+        *self.matcher.write().await = rebuilt;
     }
 
+    pub async fn add_rule(&self, rule: MockRule) {
+        let mut rules = self.rules.write().await;
+        rules.insert(rule.id.clone(), rule);
+        self.replace_matcher(&rules).await;
+    }
+
+    /// 更新规则；仅当匹配相关字段（启用、URL、正则标记、方法、创建顺序）变化或新规则
+    /// 时才重建匹配器，仅改名称/响应等不付出正则重编译开销。
     pub async fn update_rule(&self, rule: MockRule) {
         let mut rules = self.rules.write().await;
-        if let Some(existing) = rules.get_mut(&rule.id) {
-            let url_pattern_old = existing.url_pattern.clone();
-            let is_regex_old = existing.is_regex;
-            if !url_pattern_old.eq(&rule.url_pattern) || is_regex_old != rule.is_regex {
-                let mut matcher = self.matcher.write().await;
-                if matcher
-                    .exact_match_map
-                    .contains_key(&(url_pattern_old.clone(), rule.method.to_string()))
-                {
-                    matcher
-                        .exact_match_map
-                        .remove(&(url_pattern_old.clone(), rule.method.to_string()));
-                }
-                if is_regex_old {
-                    matcher
-                        .regex_rules
-                        .remove(&(url_pattern_old, rule.method.to_string()));
-                }
+        let matcher_affected = match rules.get(&rule.id) {
+            Some(existing) => {
+                existing.enabled != rule.enabled
+                    || existing.url_pattern != rule.url_pattern
+                    || existing.is_regex != rule.is_regex
+                    || existing.method != rule.method
+                    || existing.created_at != rule.created_at
             }
-        }
-        let mut matcher = self.matcher.write().await;
-        if rule.is_regex {
-            if let Ok(regex) = Regex::new(&rule.url_pattern) {
-                matcher.regex_rules.insert(
-                    (rule.url_pattern.clone(), rule.method.to_string()),
-                    CompiledRule {
-                        rule_id: rule.id.clone(),
-                        regex: Some(regex),
-                    },
-                );
-            }
-        } else {
-            matcher.exact_match_map.insert(
-                (rule.url_pattern.clone(), rule.method.to_string()),
-                rule.id.clone(),
-            );
-        }
-
+            None => true,
+        };
         rules.insert(rule.id.clone(), rule);
+        if matcher_affected {
+            self.replace_matcher(&rules).await;
+        }
+    }
+
+    /// 只更新规则的分组元数据；不影响匹配器。返回更新后的规则（规则不在内存中返回 None）。
+    pub async fn set_rule_group_metadata(
+        &self,
+        rule_id: &str,
+        group_id: Option<&str>,
+    ) -> Option<MockRule> {
+        let mut rules = self.rules.write().await;
+        let rule = rules.get_mut(rule_id)?;
+        rule.group_id = group_id.map(str::to_string);
+        Some(rule.clone())
     }
 
     pub async fn delete_rule(&self, rule_id: &str) {
         let mut rules = self.rules.write().await;
-        if let Some(rule) = rules.remove(rule_id) {
-            let mut matcher = self.matcher.write().await;
-            if rule.is_regex {
-                matcher
-                    .regex_rules
-                    .remove(&(rule.url_pattern, rule.method.to_string()));
-            } else {
-                matcher
-                    .exact_match_map
-                    .remove(&(rule.url_pattern, rule.method.to_string()));
-            }
+        if rules.remove(rule_id).is_some() {
+            self.replace_matcher(&rules).await;
         }
     }
 
     pub async fn delete_all_rules(&self) {
         let mut rules = self.rules.write().await;
         rules.clear();
-        let mut matcher = self.matcher.write().await;
-        matcher.exact_match_map.clear();
-        matcher.regex_rules.clear();
+        self.replace_matcher(&rules).await;
+    }
+
+    /// 批量启停：一次临界区内修改全部目标规则，只重建一次匹配器。
+    pub async fn set_rules_enabled_batch(&self, rule_ids: &[String], enabled: bool) {
+        let mut rules = self.rules.write().await;
+        let mut changed = false;
+        for id in rule_ids {
+            if let Some(rule) = rules.get_mut(id)
+                && rule.enabled != enabled
+            {
+                rule.enabled = enabled;
+                changed = true;
+            }
+        }
+        if changed {
+            self.replace_matcher(&rules).await;
+        }
+    }
+
+    /// 批量移除规则（删除分组并删除规则、清空规则）：只重建一次匹配器。
+    pub async fn remove_rules(&self, rule_ids: &[String]) {
+        let mut rules = self.rules.write().await;
+        let mut changed = false;
+        for id in rule_ids {
+            changed |= rules.remove(id).is_some();
+        }
+        if changed {
+            self.replace_matcher(&rules).await;
+        }
     }
 }
 
@@ -767,5 +765,76 @@ mod tests {
         assert_eq!(body, r#"{"from":"variant"}"#);
 
         shutdown_tx.send(true).expect("failed to send shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_reads_and_batch_rebuild_no_deadlock() {
+        use crate::event::NoopEmitter;
+
+        let service = MockService::new(
+            "svc".into(),
+            "Test".into(),
+            "127.0.0.1:0".into(),
+            "http://example.com".into(),
+        );
+        let rules: Arc<RwLock<HashMap<String, MockRule>>> = Arc::new(RwLock::new(HashMap::new()));
+        let matcher = Arc::new(RwLock::new(RuleMatcher::build(&*rules.read().await)));
+        let (shutdown_tx, _rx) = watch::channel(false);
+        let server = Arc::new(ProxyServer::new(
+            service,
+            rules,
+            Arc::new(NoopEmitter),
+            matcher,
+            Arc::new(ScriptEngine::new().unwrap()),
+            shutdown_tx,
+        ));
+        let ids = vec!["r1".to_string(), "r2".to_string()];
+        for id in &ids {
+            let rule = MockRule::new(
+                id.clone(),
+                "svc".into(),
+                "/api/x".into(),
+                false,
+                crate::domain::Method::Get,
+                true,
+                false,
+                "{}".into(),
+                None,
+                false,
+            );
+            server.add_rule(rule).await;
+        }
+
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let server = server.clone();
+            let ids = ids.clone();
+            handles.push(tokio::spawn(async move {
+                for i in 0..80 {
+                    // 请求路径的锁顺序：rules.read -> matcher.read
+                    let rules = server.rules.read().await;
+                    let matcher = server.matcher.read().await;
+                    let _ = matcher.match_rule("GET", "/api/x", &rules);
+                    drop(matcher);
+                    drop(rules);
+                    if i % 5 == 0 {
+                        server
+                            .set_rules_enabled_batch(&ids, (i / 5 + t) % 2 == 0)
+                            .await;
+                    }
+                    if i % 17 == 0 {
+                        server.set_rule_group_metadata(&ids[0], Some("g1")).await;
+                    }
+                }
+            }));
+        }
+        let all = async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), all)
+            .await
+            .expect("并发读写与批量重建不应死锁");
     }
 }

@@ -55,10 +55,12 @@ const INSTRUCTIONS: &str = r#"Mockproxyrs 桌面应用的规则管理接口。�
 规则（MockRule）：
 - id、serviceId
 - name：规则名称，仅作展示标签，不参与匹配；null 表示未命名。create_rule 可直接指定，update_rule 可改，传空字符串或 null 清除
+- groupId：所属规则分组 id；null 表示未分组。create_rule 可传 group_id 指定，update_rule 不改分组，移动分组用 set_rule_group
+- createdAt：创建顺序时间戳（由数据库分配，更新不变），用于排序与冲突优先级
 - urlPattern：匹配模式，匹配语义见下文「URL 匹配」
 - isRegex：urlPattern 是否按正则解释
 - method：ALL / GET / POST / PUT / DELETE（大小写不敏感）
-- enabled：是否启用 mock。注意：未启用的规则仍参与匹配并会遮住后面的规则，只是命中后按透传处理
+- enabled：是否启用 mock。未启用的规则不参与匹配（既不命中也不遮挡其它规则）；默认 true
 - forwardAndRecord：开启后先转发到上游并记录真实响应，但仍返回 mock 响应
 - delayMs：延迟响应毫秒数
 - 默认响应 = useScript（类型）+ mockResponse（内容）
@@ -71,17 +73,20 @@ const INSTRUCTIONS: &str = r#"Mockproxyrs 桌面应用的规则管理接口。�
 
 当前生效的响应 = selectedVariantId 指向的变体（类型 + 内容），否则是默认响应。切换类型会替换内容。
 
+规则分组（RuleGroup）：服务内规则的命名容器，只影响组织与展示，不影响匹配。用 list_rule_groups 查看（含 ruleCount/enabledCount），create_rule_group / rename_rule_group / delete_rule_group（delete_rules=true 时连规则一并删除）管理；set_rule_group_enabled 批量启停组内规则，set_service_rules_enabled 批量启停服务全部规则。已启用规则冲突用 list_rule_conflicts 查询（仅分析已启用规则）。
+
 ## URL 匹配（最容易写出与预期不符的规则，务必读完）
 请求 URL 分为 path（? 之前）与完整 url（含 query）两部分参与匹配。按以下顺序尝试，命中即停：
 1. isRegex=false：path 与 urlPattern 字符串完全相等（不是前缀匹配，/api/users 不会命中 /api/users/123）。先找 method 相同的规则，再找 method=ALL 的规则
 2. isRegex=false：完整 url（含 query）与 urlPattern 完全相等，如 /api/users?id=1。先 method 相同，再 method=ALL
-3. isRegex=true：对 path 做正则“部分匹配”（regex.is_match，不锚定首尾），/api/users 会命中 /api/users/123 和 /api/users-admin。要全路径匹配请自己写 ^...$。多条正则同时命中时取哪一条不确定（无优先级），请让正则互不重叠
-方法过滤在每一层内部：精确方法优先于 ALL，但精确匹配层整体优先于正则层。
+3. isRegex=true：对 path 做正则“部分匹配”（regex.is_match，不锚定首尾），/api/users 会命中 /api/users/123 和 /api/users-admin。要全路径匹配请自己写 ^...$。多条正则同时命中时，按创建顺序较新者优先（createdAt 大者胜，并列时 id 大者胜）
+方法过滤在每一层内部：精确方法优先于 ALL，但精确匹配层整体优先于正则层。未启用的规则不参与匹配。
 典型坑：
 - 想匹配 /api/users/123 这样的动态路径 → 用正则 ^/api/users/[^/]+$
 - 一条 method=GET 的精确规则和一条 method=ALL 的正则规则都能命中 → 精确规则赢
-- 同一 urlPattern+method 的两条精确规则 → 后保存的覆盖先保存的（匹配器以 urlPattern+method 为键）
-- 多条正则都能命中 → 结果不确定，请缩小正则范围或改用精确匹配
+- 同一 urlPattern+method 的两条精确规则 → 创建时间较新者生效（createdAt 大者胜，不再按保存先后覆盖）
+- 多条正则都能命中 → 创建时间较新者优先，建议仍尽量缩小正则范围
+- 修改规则字段不改变 createdAt，也不改变优先级
 
 ## 脚本 API（kind=script / useScript=true）
 脚本是普通函数体，用 return 返回响应，同步执行。可用全局变量：
@@ -305,15 +310,18 @@ mod tests {
                 "instructions 缺少约定关键词: {kw}"
             );
         }
-        // URL 匹配语义：精确相等非前缀、正则部分匹配、优先级、未启用仍参与匹配
+        // URL 匹配语义：精确相等非前缀、正则部分匹配、确定性优先级、未启用不参与匹配
         for kw in [
             "URL 匹配",
             "不是前缀匹配",
             "regex.is_match",
             "^...$",
-            "不确定",
-            "未启用的规则仍参与匹配",
-            "后保存的覆盖先保存的",
+            "创建顺序较新者优先",
+            "未启用的规则不参与匹配",
+            "创建时间较新者生效",
+            "groupId",
+            "list_rule_groups",
+            "list_rule_conflicts",
         ] {
             assert!(
                 instructions.contains(kw),
@@ -387,6 +395,18 @@ mod tests {
         assert!(names.contains(&"list_services"));
         assert!(names.contains(&"create_rule"));
         assert!(names.contains(&"select_response_variant"));
+        for new_tool in [
+            "list_rule_groups",
+            "create_rule_group",
+            "rename_rule_group",
+            "delete_rule_group",
+            "set_rule_group",
+            "set_rule_group_enabled",
+            "set_service_rules_enabled",
+            "list_rule_conflicts",
+        ] {
+            assert!(names.contains(&new_tool), "缺少新工具: {new_tool}");
+        }
     }
 
     #[tokio::test]

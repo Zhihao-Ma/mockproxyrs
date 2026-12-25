@@ -37,6 +37,9 @@ import type {
   CreateRuleParams,
   UpdateRuleParams,
   UpgradeNotice,
+  RuleGroupSummary,
+  RuleGroupDeleteResult,
+  ConflictReport,
 } from "@/types";
 
 /**
@@ -128,6 +131,40 @@ export function deleteRule(id: string): Promise<void> {
 /** 删除服务的所有规则 */
 export function deleteRulesByService(serviceId: string): Promise<void> {
   return request<void>("delete_rules_by_service", { serviceId });
+}
+
+// ==================== 规则分组与批量操作 ====================
+
+export function listRuleGroups(serviceId: string): Promise<RuleGroupSummary[]> {
+  return request<RuleGroupSummary[]>("list_rule_groups", { serviceId });
+}
+
+export function addRuleGroup(serviceId: string, name?: string | null): Promise<RuleGroupSummary> {
+  return request<RuleGroupSummary>("add_rule_group", { serviceId, name: name ?? null });
+}
+
+export function renameRuleGroup(id: string, name: string | null): Promise<RuleGroupSummary> {
+  return request<RuleGroupSummary>("rename_rule_group", { id, name });
+}
+
+export function deleteRuleGroup(id: string, deleteRules = false): Promise<RuleGroupDeleteResult> {
+  return request<RuleGroupDeleteResult>("delete_rule_group", { id, deleteRules });
+}
+
+export function setRuleGroup(ruleId: string, groupId: string | null): Promise<MockRule> {
+  return request<MockRule>("set_rule_group", { ruleId, groupId });
+}
+
+export function setGroupRulesEnabled(groupId: string, enabled: boolean): Promise<string[]> {
+  return request<string[]>("set_group_rules_enabled", { groupId, enabled });
+}
+
+export function setAllRulesEnabled(serviceId: string, enabled: boolean): Promise<string[]> {
+  return request<string[]>("set_all_rules_enabled", { serviceId, enabled });
+}
+
+export function analyzeRuleConflicts(serviceId: string): Promise<ConflictReport> {
+  return request<ConflictReport>("analyze_rule_conflicts", { serviceId });
 }
 
 // ==================== 响应变体 ====================

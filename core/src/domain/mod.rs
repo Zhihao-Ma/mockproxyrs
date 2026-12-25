@@ -7,6 +7,7 @@ mod proxy_config;
 
 pub use mock_config::{
     Method, MockResponseVariant, MockRule, MockRuleDTO, MockService, MockServiceDetail,
-    ResponseEvent, ResponseKind, ServiceStatus, UpdateRuleParams,
+    ResponseEvent, ResponseKind, RuleGroup, RuleGroupDeleteResult, RuleGroupSummary, ServiceStatus,
+    UpdateRuleParams, normalize_group_name,
 };
 pub use proxy_config::ForwardProxyConfig;

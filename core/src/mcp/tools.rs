@@ -103,6 +103,15 @@ impl McpTools {
         let content_desc = "响应内容，原样返回：Content-Type 固定 application/json;charset=UTF-8，不做 JSON 校验；kind=script 时是 JS 函数体";
         let variant_name = s("变体名称，仅作展示标签，脚本与匹配都引用不到；引用变体请用 id");
         let rule_name = s("规则名称，仅作展示标签，不参与匹配；传空字符串或 null 清除名称");
+        let group_id = s("规则分组 ID，可通过 list_rule_groups 获取");
+        let nullable_group_id = json!({
+            "type": ["string", "null"],
+            "description": "规则分组 ID；null 表示未分组/移出分组"
+        });
+        let nullable_group_name = json!({
+            "type": ["string", "null"],
+            "description": "分组名称；null 或空字符串表示未命名分组"
+        });
 
         vec![
             tool(
@@ -113,7 +122,7 @@ impl McpTools {
             ),
             tool(
                 "list_rules",
-                "列出指定服务下的全部 Mock 规则，已含响应集与当前激活项，通常无需再调 list_response_variants。",
+                "列出指定服务下的全部 Mock 规则（含 groupId/createdAt、响应集与当前激活项），通常无需再调 list_response_variants。",
                 json!({ "service_id": service_id }),
                 &["service_id"],
             ),
@@ -130,11 +139,12 @@ impl McpTools {
                 json!({
                     "service_id": service_id,
                     "name": rule_name,
+                    "group_id": nullable_group_id,
                     "url_pattern": url_pattern,
                     "method": method,
                     "is_regex": is_regex,
                     "mock_response": s(&format!("默认响应内容（规则未选中变体时生效）。{content_desc}")),
-                    "enabled": b("是否启用 mock，默认 true。注意未启用的规则仍参与匹配并遮住后面的规则，只是命中后按透传处理"),
+                    "enabled": b("是否启用 mock，默认 true。未启用的规则不参与匹配"),
                     "forward_and_record": b("是否转发并记录真实响应，默认 false"),
                     "delay_ms": json!({ "type": ["integer", "null"], "minimum": 0, "description": "延迟响应毫秒数" }),
                     "use_script": b("默认响应是否为 JS 脚本（函数体，写法见 instructions），默认 false（静态）"),
@@ -144,7 +154,7 @@ impl McpTools {
             tool(
                 "update_rule",
                 "更新 Mock 规则，只传需要修改的字段，其余保持不变。delay_ms 传 null 表示清空。\
-                 不改变响应变体与激活项，请用 select_response_variant 等工具。返回更新后的规则。",
+                 不改变响应变体、激活项与分组归属（移动分组请用 set_rule_group）。返回更新后的规则。",
                 json!({
                     "rule_id": rule_id,
                     "name": rule_name,
@@ -152,7 +162,7 @@ impl McpTools {
                     "method": method,
                     "is_regex": is_regex,
                     "mock_response": s(&format!("默认响应内容（规则本身的响应，选中变体时以变体为准）。{content_desc}")),
-                    "enabled": b("是否启用 mock。注意未启用的规则仍参与匹配并遮住后面的规则，只是命中后按透传处理"),
+                    "enabled": b("是否启用 mock。未启用的规则不参与匹配"),
                     "forward_and_record": b("是否转发并记录真实响应"),
                     "delay_ms": json!({ "type": ["integer", "null"], "minimum": 0, "description": "延迟响应毫秒数" }),
                     "use_script": b("默认响应是否为 JS 脚本（函数体，写法见 instructions）"),
@@ -222,6 +232,57 @@ impl McpTools {
                 json!({ "rule_id": rule_id, "variant_id": variant_id }),
                 &["rule_id", "variant_id"],
             ),
+            tool(
+                "list_rule_groups",
+                "列出指定服务下的规则分组摘要（含 ruleCount/enabledCount），按创建时间倒序；服务不存在返回空数组。",
+                json!({ "service_id": service_id }),
+                &["service_id"],
+            ),
+            tool(
+                "create_rule_group",
+                "在指定服务下新建规则分组（可传 name，缺省为未命名分组），返回分组摘要。",
+                json!({ "service_id": service_id, "name": nullable_group_name }),
+                &["service_id"],
+            ),
+            tool(
+                "rename_rule_group",
+                "重命名规则分组；name 必填，null 或空字符串表示清除为未命名分组。返回更新后的分组摘要。",
+                json!({ "group_id": group_id, "name": nullable_group_name }),
+                &["group_id", "name"],
+            ),
+            tool(
+                "delete_rule_group",
+                "删除规则分组。delete_rules 默认 false：组内规则移至未分组；true：同时删除组内全部规则。重复删除返回错误。",
+                json!({
+                    "group_id": group_id,
+                    "delete_rules": b("是否同时删除组内规则，默认 false"),
+                }),
+                &["group_id"],
+            ),
+            tool(
+                "set_rule_group",
+                "修改规则归属分组；group_id 必填，传 null 表示移出分组。返回更新后的规则。",
+                json!({ "rule_id": rule_id, "group_id": nullable_group_id }),
+                &["rule_id", "group_id"],
+            ),
+            tool(
+                "set_rule_group_enabled",
+                "批量启用或禁用分组内全部规则，返回 { ok, groupId, serviceId, enabled, ruleIds }。",
+                json!({ "group_id": group_id, "enabled": b("true 启用，false 禁用") }),
+                &["group_id", "enabled"],
+            ),
+            tool(
+                "set_service_rules_enabled",
+                "批量启用或禁用服务内全部规则（不受页面筛选影响），返回 { ok, serviceId, enabled, ruleIds }。",
+                json!({ "service_id": service_id, "enabled": b("true 启用，false 禁用") }),
+                &["service_id", "enabled"],
+            ),
+            tool(
+                "list_rule_conflicts",
+                "分析指定服务内已启用规则的冲突（精确重复、正则同模式重复、精确遮挡正则提示），返回结构化报告，含每条参与规则明细与 winRuleId。",
+                json!({ "service_id": service_id }),
+                &["service_id"],
+            ),
         ]
     }
 
@@ -290,6 +351,7 @@ impl McpTools {
                     None,
                     false,
                 );
+                rule.group_id = optional_nullable_str(args, "group_id")?;
                 apply_rule_patch(&mut rule, args)?;
                 finish(self.store.save_rule(rule).await)
             }
@@ -410,6 +472,75 @@ impl McpTools {
                 let rule_id = required_str(args, "rule_id")?;
                 let variant_id = required_str(args, "variant_id")?;
                 finish(self.store.delete_variant(&rule_id, &variant_id).await)
+            }
+            "list_rule_groups" => {
+                let service_id = required_str(args, "service_id")?;
+                finish(self.store.list_rule_groups(&service_id).await)
+            }
+            "create_rule_group" => {
+                let service_id = required_str(args, "service_id")?;
+                let name = optional_nullable_str(args, "name")?;
+                finish(self.store.create_rule_group(&service_id, name).await)
+            }
+            "rename_rule_group" => {
+                let group_id = required_str(args, "group_id")?;
+                let name = required_nullable_str(args, "name")?;
+                finish(self.store.rename_rule_group(&group_id, name).await)
+            }
+            "delete_rule_group" => {
+                let group_id = required_str(args, "group_id")?;
+                let delete_rules = optional_bool(args, "delete_rules")?.unwrap_or(false);
+                finish(self.store.delete_rule_group(&group_id, delete_rules).await)
+            }
+            "set_rule_group" => {
+                let rule_id = required_str(args, "rule_id")?;
+                let group_id = required_nullable_str(args, "group_id")?;
+                finish(
+                    self.store
+                        .set_rule_group(&rule_id, group_id.as_deref())
+                        .await,
+                )
+            }
+            "set_rule_group_enabled" => {
+                let group_id = required_str(args, "group_id")?;
+                let enabled = required_bool(args, "enabled")?;
+                let group = match self.store.get_rule_group(&group_id).await {
+                    Ok(group) => group,
+                    Err(e) => return Ok(ToolResult::error(e.to_string())),
+                };
+                let rule_ids = match self.store.set_group_rules_enabled(&group_id, enabled).await {
+                    Ok(ids) => ids,
+                    Err(e) => return Ok(ToolResult::error(e.to_string())),
+                };
+                Ok(ToolResult::ok(&json!({
+                    "ok": true,
+                    "groupId": group.id,
+                    "serviceId": group.service_id,
+                    "enabled": enabled,
+                    "ruleIds": rule_ids,
+                })))
+            }
+            "set_service_rules_enabled" => {
+                let service_id = required_str(args, "service_id")?;
+                let enabled = required_bool(args, "enabled")?;
+                let rule_ids = match self
+                    .store
+                    .set_service_rules_enabled(&service_id, enabled)
+                    .await
+                {
+                    Ok(ids) => ids,
+                    Err(e) => return Ok(ToolResult::error(e.to_string())),
+                };
+                Ok(ToolResult::ok(&json!({
+                    "ok": true,
+                    "serviceId": service_id,
+                    "enabled": enabled,
+                    "ruleIds": rule_ids,
+                })))
+            }
+            "list_rule_conflicts" => {
+                let service_id = required_str(args, "service_id")?;
+                finish(self.store.analyze_rule_conflicts(&service_id).await)
             }
             other => Err(format!("Unknown tool: {}", other)),
         }
@@ -556,6 +687,23 @@ fn required_bool(args: &Args, key: &str) -> ArgsResult<bool> {
     match args.get(key) {
         Some(v) => value_as_bool(v, key),
         None => Err(format!("Missing required argument: {}", key)),
+    }
+}
+
+/// 可选的可空字符串：缺参或 null 均为 None，传字符串为 Some
+fn optional_nullable_str(args: &Args, key: &str) -> ArgsResult<Option<String>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => value_as_str(v, key).map(Some),
+    }
+}
+
+/// 必填的可空字符串：缺参为协议错误，null 为 None，传字符串为 Some
+fn required_nullable_str(args: &Args, key: &str) -> ArgsResult<Option<String>> {
+    match args.get(key) {
+        None => Err(format!("Missing required argument: {}", key)),
+        Some(Value::Null) => Ok(None),
+        Some(v) => value_as_str(v, key).map(Some),
     }
 }
 
@@ -1136,5 +1284,142 @@ mod tests {
                 .is_err()
         );
         assert!(tools.call("unknown", &Args::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_rule_group_tools_match_ui_semantics() {
+        let (tools, svc) = setup().await;
+        let t = |name: &'static str, a: Args| {
+            let tools = &tools;
+            async move { tools.call(name, &a).await.unwrap() }
+        };
+
+        let r = t(
+            "create_rule_group",
+            args(&[("service_id", json!(svc)), ("name", json!("登录"))]),
+        )
+        .await;
+        assert!(!r.is_error);
+        let group: Value = serde_json::from_str(&r.text).unwrap();
+        let group_id = group["id"].as_str().unwrap().to_string();
+        assert_eq!(group["name"], "登录");
+
+        let r = t(
+            "create_rule",
+            args(&[
+                ("service_id", json!(svc)),
+                ("group_id", json!(group_id)),
+                ("url_pattern", json!("/api/login")),
+                ("name", json!("Login")),
+            ]),
+        )
+        .await;
+        let rule: MockRule = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(rule.group_id.as_deref(), Some(group_id.as_str()));
+        let rule_id = rule.id.clone();
+
+        let r = t("list_rule_groups", args(&[("service_id", json!(svc))])).await;
+        let groups: Vec<Value> = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["ruleCount"], 1);
+        assert_eq!(groups[0]["enabledCount"], 1);
+
+        // update_rule 不触碰分组归属
+        let r = t(
+            "update_rule",
+            args(&[("rule_id", json!(rule_id)), ("enabled", json!(true))]),
+        )
+        .await;
+        let updated: MockRule = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(updated.group_id.as_deref(), Some(group_id.as_str()));
+
+        // set_rule_group 必填 group_id（null 表示未分组）
+        assert!(
+            tools
+                .call("set_rule_group", &args(&[("rule_id", json!(rule_id))]))
+                .await
+                .is_err()
+        );
+        let r = t(
+            "set_rule_group",
+            args(&[("rule_id", json!(rule_id)), ("group_id", Value::Null)]),
+        )
+        .await;
+        let moved: MockRule = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(moved.group_id, None);
+        t(
+            "set_rule_group",
+            args(&[("rule_id", json!(rule_id)), ("group_id", json!(group_id))]),
+        )
+        .await;
+
+        // rename 必填 name；null 清除为未命名
+        assert!(
+            tools
+                .call("rename_rule_group", &args(&[("group_id", json!(group_id))]))
+                .await
+                .is_err()
+        );
+        let r = t(
+            "rename_rule_group",
+            args(&[("group_id", json!(group_id)), ("name", Value::Null)]),
+        )
+        .await;
+        let renamed: Value = serde_json::from_str(&r.text).unwrap();
+        assert!(renamed["name"].is_null());
+
+        // 分组批量启停 / 服务全部启停
+        let r = t(
+            "set_rule_group_enabled",
+            args(&[("group_id", json!(group_id)), ("enabled", json!(false))]),
+        )
+        .await;
+        let result: Value = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["serviceId"], svc);
+        assert_eq!(result["ruleIds"].as_array().unwrap().len(), 1);
+        let r = t("list_rules", args(&[("service_id", json!(svc))])).await;
+        let rules: Vec<MockRule> = serde_json::from_str(&r.text).unwrap();
+        assert!(!rules[0].enabled);
+
+        let r = t(
+            "set_service_rules_enabled",
+            args(&[("service_id", json!(svc)), ("enabled", json!(true))]),
+        )
+        .await;
+        let result: Value = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["ruleIds"].as_array().unwrap().len(), 1);
+
+        // 冲突工具：再建一条相同精确规则
+        t(
+            "create_rule",
+            args(&[
+                ("service_id", json!(svc)),
+                ("url_pattern", json!("/api/login")),
+                ("method", json!("ALL")),
+            ]),
+        )
+        .await;
+        let r = t("list_rule_conflicts", args(&[("service_id", json!(svc))])).await;
+        let report: Value = serde_json::from_str(&r.text).unwrap();
+        assert!(!report["conflicts"].as_array().unwrap().is_empty());
+        assert!(report["conflicts"][0]["rules"].as_array().unwrap().len() >= 2);
+        assert!(report["conflicts"][0]["winRuleId"].is_string());
+
+        // 删除分组默认保留规则；重复删除返回 isError 结果
+        let r = t("delete_rule_group", args(&[("group_id", json!(group_id))])).await;
+        assert!(!r.is_error);
+        let deleted: Value = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(deleted["deleteRules"], false);
+        let r = t("list_rules", args(&[("service_id", json!(svc))])).await;
+        let rules: Vec<MockRule> = serde_json::from_str(&r.text).unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.id == rule_id && r.group_id.is_none())
+        );
+        let r = t("delete_rule_group", args(&[("group_id", json!(group_id))])).await;
+        assert!(r.is_error, "重复删除返回业务错误");
     }
 }

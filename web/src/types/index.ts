@@ -78,6 +78,10 @@ export type Method = "ALL" | "GET" | "POST" | "PUT" | "DELETE";
 export interface MockRule {
   id: string;
   serviceId: string;
+  /** 所属规则分组 ID；null 表示未分组 */
+  groupId: string | null;
+  /** 创建顺序时间戳（数据库分配；用于排序与冲突优先级） */
+  createdAt: number;
   /** 规则名称：仅作展示标签，不参与匹配；null 表示未命名（展示时回退到 urlPattern） */
   name: string | null;
   /** URL 匹配模式 */
@@ -100,6 +104,26 @@ export interface MockRule {
   responseVariants: ResponseVariant[];
   /** 当前选中的响应变体 ID，null 表示使用规则的默认响应 */
   selectedVariantId: string | null;
+}
+
+/**
+ * 规则分组摘要（列表/创建/重命名/事件统一使用）
+ */
+export interface RuleGroupSummary {
+  id: string;
+  serviceId: string;
+  name: string | null;
+  createdAt: number;
+  ruleCount: number;
+  enabledCount: number;
+}
+
+/** 删除分组的结果（命令返回值与 ruleGroupDeleted 事件同构） */
+export interface RuleGroupDeleteResult {
+  groupId: string;
+  serviceId: string;
+  deleteRules: boolean;
+  ruleIds: string[];
 }
 
 /**
@@ -181,6 +205,8 @@ export interface UpdateServiceParams {
  */
 export interface CreateRuleParams {
   serviceId: string;
+  /** 所属分组 ID；null/缺省表示未分组 */
+  groupId?: string | null;
   /** 规则名称（可选）；空白视为未命名 */
   name?: string | null;
   urlPattern: string;
@@ -225,7 +251,52 @@ export type RuleChangeEvent =
   | { type: "updated"; rule: MockRule }
   | { type: "deleted"; ruleId: string; serviceId: string }
   /** 服务启停状态变化（桌面按钮 / 将来的 MCP 工具触发） */
-  | { type: "serviceRunning"; serviceId: string; running: boolean };
+  | { type: "serviceRunning"; serviceId: string; running: boolean }
+  /** 批量启用/禁用（分组或服务全部）：轻量补丁 */
+  | { type: "batchEnabled"; serviceId: string; ruleIds: string[]; enabled: boolean }
+  /** 清空服务规则（保留分组） */
+  | { type: "rulesCleared"; serviceId: string }
+  | { type: "ruleGroupCreated"; group: RuleGroupSummary }
+  | { type: "ruleGroupUpdated"; group: RuleGroupSummary }
+  | {
+      type: "ruleGroupDeleted";
+      groupId: string;
+      serviceId: string;
+      deleteRules: boolean;
+      ruleIds: string[];
+    };
+
+/**
+ * 规则冲突类型（与后端 conflict 模块对应）
+ */
+export type ConflictSeverity = "error" | "warning" | "info";
+export type ConflictType = "exactDuplicate" | "regexDuplicate" | "exactShadowsRegex";
+
+export interface ConflictRuleRef {
+  ruleId: string;
+  name: string | null;
+  urlPattern: string;
+  method: Method;
+  isRegex: boolean;
+  groupId: string | null;
+  groupName: string | null;
+  /** name 非空取 name，否则 urlPattern */
+  label: string;
+}
+
+export interface RuleConflict {
+  conflictType: ConflictType;
+  severity: ConflictSeverity;
+  message: string;
+  methods: Method[];
+  rules: ConflictRuleRef[];
+  winRuleId: string | null;
+}
+
+export interface ConflictReport {
+  serviceId: string;
+  conflicts: RuleConflict[];
+}
 
 /**
  * 版本更新提示（应用升级后首次启动时后端返回）

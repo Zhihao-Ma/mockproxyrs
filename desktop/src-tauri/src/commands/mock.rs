@@ -6,9 +6,10 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::state::{AppState, TauriChannelEmitter, TauriRuleChangeEmitter};
+use mockproxyrs_core::conflict::ConflictReport;
 use mockproxyrs_core::domain::{
     Method, MockRule, MockRuleDTO, MockService, MockServiceDetail, ResponseEvent, ResponseKind,
-    ServiceStatus, UpdateRuleParams,
+    RuleGroupDeleteResult, RuleGroupSummary, ServiceStatus, UpdateRuleParams,
 };
 use mockproxyrs_core::event::{RuleChangeEmitter, RuleChangeEvent};
 use mockproxyrs_core::proxy::{ProxyServer, RuleMatcher};
@@ -115,14 +116,7 @@ pub async fn delete_service(id: String, state: State<'_, AppState>) -> Result<()
         return Err("服务运行中，请先停止服务".to_string());
     }
 
-    // 删除规则
-    state
-        .repository
-        .delete_rules_by_service(&id)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // 删除服务
+    // 单事务删除服务及其规则、变体、分组
     state
         .repository
         .delete_service(&id)
@@ -274,8 +268,9 @@ pub async fn add_rule(params: MockRuleDTO, state: State<'_, AppState>) -> Result
         params.delay_ms,
         params.use_script.unwrap_or(false),
     );
-    // 名称：空白由仓库归一为未命名
+    // 名称：空白由仓库归一为未命名；分组归属只在创建时写入
     rule.name = params.name;
+    rule.group_id = params.group_id;
 
     state
         .rule_store()
@@ -448,25 +443,130 @@ pub async fn delete_rule(id: String, state: State<'_, AppState>) -> Result<(), S
         .map_err(|e| e.to_string())
 }
 
-/// 删除服务的所有规则
+/// 删除服务的所有规则（保留分组）
 #[tauri::command]
 pub async fn delete_rules_by_service(
     service_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state
-        .repository
+        .rule_store()
         .delete_rules_by_service(&service_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
 
-    // 更新运行中服务的规则
-    let services = state.services.read().await;
-    if let Some(running) = services.get(&service_id) {
-        running.delete_all_rules().await;
-    }
+// ==================== 规则分组与批量操作 ====================
 
-    Ok(())
+/// 列出服务内的规则分组摘要
+#[tauri::command]
+pub async fn list_rule_groups(
+    service_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<RuleGroupSummary>, String> {
+    state
+        .rule_store()
+        .list_rule_groups(&service_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 新建规则分组
+#[tauri::command]
+pub async fn add_rule_group(
+    service_id: String,
+    name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RuleGroupSummary, String> {
+    state
+        .rule_store()
+        .create_rule_group(&service_id, name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 重命名规则分组
+#[tauri::command]
+pub async fn rename_rule_group(
+    id: String,
+    name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RuleGroupSummary, String> {
+    state
+        .rule_store()
+        .rename_rule_group(&id, name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 删除规则分组（可选是否连带删除组内规则）
+#[tauri::command]
+pub async fn delete_rule_group(
+    id: String,
+    delete_rules: bool,
+    state: State<'_, AppState>,
+) -> Result<RuleGroupDeleteResult, String> {
+    state
+        .rule_store()
+        .delete_rule_group(&id, delete_rules)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 修改规则所属分组；group_id 为 null 表示移出分组
+#[tauri::command]
+pub async fn set_rule_group(
+    rule_id: String,
+    group_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<MockRule, String> {
+    state
+        .rule_store()
+        .set_rule_group(&rule_id, group_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 批量启用/禁用分组内全部规则
+#[tauri::command]
+pub async fn set_group_rules_enabled(
+    group_id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    state
+        .rule_store()
+        .set_group_rules_enabled(&group_id, enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 批量启用/禁用服务内全部规则（不受页面筛选影响）
+#[tauri::command]
+pub async fn set_all_rules_enabled(
+    service_id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    state
+        .rule_store()
+        .set_service_rules_enabled(&service_id, enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 分析服务内已启用规则的冲突
+#[tauri::command]
+pub async fn analyze_rule_conflicts(
+    service_id: String,
+    state: State<'_, AppState>,
+) -> Result<ConflictReport, String> {
+    state
+        .rule_store()
+        .analyze_rule_conflicts(&service_id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 创建事件通道

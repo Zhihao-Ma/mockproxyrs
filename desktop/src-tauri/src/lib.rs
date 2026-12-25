@@ -13,14 +13,17 @@
 // limitations under the License.
 
 mod commands;
+mod single_instance;
 mod state;
 
 use commands::*;
 use log::info;
 use mockproxyrs_core::mock::ScriptEngine;
 use mockproxyrs_core::repository::SqliteRepository;
+use single_instance::{AcquireOutcome, PrimaryInstance};
 use state::AppState;
 use std::time::Duration;
+use tauri::Manager;
 
 /// 初始化日志
 fn init_log(log_dir: &std::path::Path) {
@@ -53,12 +56,29 @@ fn init_log(log_dir: &std::path::Path) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 获取数据目录
+    // 数据目录（dev 与 release 隔离）；此阶段只计算路径，不创建目录。
+    let data_dir_name = if cfg!(debug_assertions) {
+        "mockproxyrs-dev"
+    } else {
+        "mockproxyrs"
+    };
     let data_dir = dirs::data_local_dir()
-        .map(|p| p.join("mockproxyrs"))
+        .map(|p| p.join(data_dir_name))
         .expect("Failed to get data directory");
 
-    // 确保目录存在
+    // 单实例必须在任何副作用（日志/数据库/端口/窗口）之前完成：
+    // 第二实例不触碰 data_dir，不初始化日志/数据库/脚本引擎。
+    let runtime_dir = single_instance::default_runtime_dir();
+    let primary = match single_instance::try_acquire_or_activate(&runtime_dir) {
+        Ok(AcquireOutcome::Primary(primary)) => primary,
+        Ok(AcquireOutcome::ActivatedElsewhere) => return,
+        Err(e) => {
+            eprintln!("mockproxyrs 启动失败: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // 确保目录存在（仅主实例）
     std::fs::create_dir_all(&data_dir).expect("Failed to create data directory");
 
     // 初始化日志
@@ -74,9 +94,29 @@ pub fn run() {
     let script_engine = ScriptEngine::new().expect("Failed to initialize script engine");
     let state = AppState::new(repository, script_engine, data_dir.clone());
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(state)
+        .manage(primary)
+        .setup(|app| {
+            // 窗口已创建：登记 AppHandle；此前收到的激活请求转为立即聚焦
+            let primary = app.state::<PrimaryInstance>();
+            primary.bind_app(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    // 关闭主窗口即退出应用（含 macOS），不依赖系统默认驻留行为；
+                    // 先置 stopping，避免退出过程中向重复启动的第二实例回复 OK。
+                    api.prevent_close();
+                    if let Some(primary) = window.try_state::<PrimaryInstance>() {
+                        primary.begin_shutdown();
+                    }
+                    window.app_handle().exit(0);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             // 服务管理
             list_services,
@@ -94,6 +134,15 @@ pub fn run() {
             update_rule,
             delete_rule,
             delete_rules_by_service,
+            // 规则分组与批量操作
+            list_rule_groups,
+            add_rule_group,
+            rename_rule_group,
+            delete_rule_group,
+            set_rule_group,
+            set_group_rules_enabled,
+            set_all_rules_enabled,
+            analyze_rule_conflicts,
             // 响应变体
             add_variant,
             rename_variant,
@@ -113,6 +162,14 @@ pub fn run() {
             // 应用
             check_app_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            if let Some(primary) = app_handle.try_state::<PrimaryInstance>() {
+                primary.begin_shutdown();
+            }
+        }
+    });
 }

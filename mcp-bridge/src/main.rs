@@ -18,7 +18,8 @@
 //! 从 stdin 逐行读取 JSON-RPC 消息，转发给桌面应用内运行的 MCP HTTP 端点，
 //! 再把响应写回 stdout。自身不持有任何规则逻辑，因此需要桌面应用处于运行状态且已启动 MCP 服务器。
 //!
-//! 用法：`mockproxyrs-mcp [--port <端口>]`，端口默认与桌面应用一致（27120）。
+//! 用法：`mockproxyrs-mcp [--port <端口>]`，端口默认与同构建模式的桌面应用一致
+//! （release 27120，debug/dev 27121）。
 //! stdout 只输出 JSON-RPC 响应，日志一律走 stderr。
 
 use http_body_util::{BodyExt, Full};

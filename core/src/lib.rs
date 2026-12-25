@@ -17,6 +17,7 @@
 //! 提供平台无关的反向代理和 Mock 功能。
 
 pub mod changelog;
+pub mod conflict;
 pub mod domain;
 pub mod error;
 pub mod event;
