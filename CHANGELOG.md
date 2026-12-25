@@ -4,6 +4,41 @@
 
 ## [Unreleased]
 
+## [0.5.0-beta.1] - 2026-12-25
+
+### 单实例与开发隔离 / Single Instance & Dev Isolation
+- 桌面应用改为单实例运行：重复启动会恢复并置前已有窗口，第二实例不初始化日志、数据库、脚本引擎、端口或窗口；关闭主窗口退出应用并释放代理/MCP 端口
+
+  The desktop app now runs as a single instance: launching it again restores and focuses the existing window, while the second instance skips logging, database, script engine, ports, and window creation; closing the main window exits and releases proxy/MCP ports
+- dev 与 release 使用独立数据目录和默认 MCP 端口（dev 27121、release 27120），可同时运行且不会因重复启动造成端口冲突；单实例锁由系统文件锁实现，进程崩溃后自动释放
+
+  Dev and release builds use separate data directories and default MCP ports (dev 27121, release 27120), so they can run side by side without startup port conflicts; the single-instance lock uses an OS file lock that is released automatically if the process crashes
+
+### 规则分组 / Rule Groups
+- 规则列表支持分组：标题右侧 `+` 新建分组，右键重命名，分组可展开/收起；规则可拖拽进入或移出分组，拖到列表空白区移入未分组，右键规则提供「移动到分组」子菜单；未分组规则始终排在分组之后
+
+  Rule groups in the rule list: use `+` next to the title to create a group, right-click to rename, expand/collapse groups, drag rules in or out, drop on empty list space to ungroup, or use the right-click "Move to group" submenu; ungrouped rules always appear after groups
+- Mock 规则页按分组展示，支持「展示全部 / 仅展示当前分组」筛选；全部展开/收起同时作用于分组区块与规则卡片；网络录制页跳转可自动展开并定位目标规则
+
+  The Mock Rules page now renders rules by group with an "All / Current group only" filter; Expand All / Collapse All applies to both group sections and rule cards; jumps from Network Recording expand and locate the target rule automatically
+- 分组支持三态批量启用（全部启用 / 部分启用 / 全部禁用），标题「全部启用」对服务全部规则生效；清空规则保留分组；删除分组支持「删除分组（保留规则）」与「删除分组并删除规则」
+
+  Groups use a tri-state batch switch (all enabled / partial / all disabled), and the header switch applies to all rules in the service; clearing rules keeps groups; deleting a group can either keep its rules (moved to Ungrouped) or delete them together
+- MCP 同步支持完整分组与批量操作：`list_rule_groups`、`create_rule_group`、`rename_rule_group`、`delete_rule_group`、`set_rule_group`、`set_rule_group_enabled`、`set_service_rules_enabled`、`list_rule_conflicts`
+
+  MCP now exposes matching group and batch tools: `list_rule_groups`, `create_rule_group`, `rename_rule_group`, `delete_rule_group`, `set_rule_group`, `set_rule_group_enabled`, `set_service_rules_enabled`, and `list_rule_conflicts`
+
+### 规则匹配与冲突校验 / Matching & Conflicts
+- 未启用规则不再参与匹配；同一匹配键的重复精确规则、多条同时命中的正则规则，统一按创建时间较新者生效（并列按 id），使匹配结果确定可复现
+
+  Disabled rules no longer participate in matching; duplicate exact rules and overlapping regex matches now deterministically prefer the most recently created rule (tie-broken by id)
+- 新增已启用规则冲突校验：提示精确规则重复、正则同模式重复与精确规则遮挡正则；报告包含参与规则明细与实际生效规则，界面提供总览、行内标记、冲突弹窗与一键定位
+
+  Added conflict checks for enabled rules: exact duplicates, duplicate regex patterns, and exact rules shadowing regex rules; the report includes participating rule details and the effective winner, with an overview bar, inline badges, a conflict dialog, and one-click locate
+- 修复规则拖拽在 Tauri WebView 下无响应的问题（改用指针事件实现）
+
+  Fixed rule drag-and-drop not responding in Tauri WebView by using pointer events
+
 ## [0.4.0] - 2026-12-19
 
 ### 规则命名 / Rule Names
