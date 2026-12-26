@@ -12,344 +12,657 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 规则匹配器
-//!
-//! 根据请求 URL 和 HTTP 方法匹配对应的 Mock 规则。
-//!
-//! # 匹配规则
-//!
-//! - **方法匹配**: 规则方法为 ALL 或与请求方法一致
-//! - **精确匹配**: `is_regex=false` 时，URL 完全匹配规则模式
-//! - **正则匹配**: `is_regex=true` 时，URL 匹配正则表达式
-//!
-//! # 性能优化
-//!
-//! - 精确匹配使用 HashMap 快速查找，O(1) 时间复杂度
-//! - 正则匹配需要遍历，O(n) 时间复杂度
-//!
-//! # 示例
-//!
-//! - `/api/users` + GET (is_regex=false) 精确匹配 GET `/api/users`
-//! - `/api/.*` + ALL (is_regex=true) 正则匹配所有 `/api/` 开头的路径
+//! 确定性规则匹配（MAT-01~07）
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use regex::Regex;
-use std::collections::HashMap;
 
-use crate::domain::{Method, MockRule};
+use crate::domain::{ConditionOp, FieldCondition, Method, MockRule, RuleConditions, Scenario};
 
-/// 编译后的规则，用于高效匹配
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum MatchTier {
+    ExactPathMethod = 1,
+    ExactPathAll = 2,
+    ExactFullUrlMethod = 3,
+    ExactFullUrlAll = 4,
+    RegexMethod = 5,
+    RegexAll = 6,
+}
+
+impl MatchTier {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            MatchTier::ExactPathMethod => "EXACT_PATH_METHOD",
+            MatchTier::ExactPathAll => "EXACT_PATH_ALL",
+            MatchTier::ExactFullUrlMethod => "EXACT_FULL_URL_METHOD",
+            MatchTier::ExactFullUrlAll => "EXACT_FULL_URL_ALL",
+            MatchTier::RegexMethod => "REGEX_METHOD",
+            MatchTier::RegexAll => "REGEX_ALL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmatchedReason {
+    NoRules,
+    MethodNotMatched,
+    PathNotMatched,
+    ConditionsNotMatched,
+    InvalidRegex,
+    Unknown,
+}
+
+impl UnmatchedReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UnmatchedReason::NoRules => "NO_RULES",
+            UnmatchedReason::MethodNotMatched => "METHOD_NOT_MATCHED",
+            UnmatchedReason::PathNotMatched => "PATH_NOT_MATCHED",
+            UnmatchedReason::ConditionsNotMatched => "CONDITIONS_NOT_MATCHED",
+            UnmatchedReason::InvalidRegex => "INVALID_REGEX",
+            UnmatchedReason::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+/// 同一请求形状下的规则全序（匹配器与冲突分析器共用，禁止各写一份）：
+/// priority 降序 → 匹配档位升序 → created_at 降序（较新者优先）→ id 降序。
+///
+/// `Ord` 的“更小”即“更优先”。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchRankKey {
+    pub priority: i32,
+    pub tier: MatchTier,
+    pub created_at: i64,
+    pub id: String,
+}
+
+impl MatchRankKey {
+    pub fn new(priority: i32, tier: MatchTier, created_at: i64, id: impl Into<String>) -> Self {
+        Self {
+            priority,
+            tier,
+            created_at,
+            id: id.into(),
+        }
+    }
+}
+
+impl PartialOrd for MatchRankKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MatchRankKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .priority
+            .cmp(&self.priority)
+            .then_with(|| self.tier.cmp(&other.tier))
+            .then_with(|| other.created_at.cmp(&self.created_at))
+            .then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+/// 候选规则排序键：(全序键, rule, reason)
+type BestCandidate = (MatchRankKey, Arc<MockRule>, &'static str);
+
 #[derive(Debug, Clone)]
 pub struct CompiledRule {
-    /// 原始规则引用的 ID
-    pub rule_id: String,
-    /// 编译后的正则表达式（仅当 is_regex=true 时有效）
+    pub rule: Arc<MockRule>,
     pub regex: Option<Regex>,
+    pub invalid_regex: bool,
 }
 
-/// 规则匹配器
-///
-/// 维护两个索引：
-/// - `exact_match_map`: 精确匹配的 URL -> 规则 ID 映射
-/// - `regex_rules`: 正则匹配规则列表
-#[derive(Debug, Clone, Default)]
-pub struct RuleMatcher {
-    /// 精确匹配映射：URL -> (规则ID, 方法)
-    pub exact_match_map: HashMap<(String, String), String>,
-    /// 正则匹配规则列表
-    pub regex_rules: HashMap<(String, String), CompiledRule>,
+#[derive(Debug, Clone)]
+pub enum MatchResult {
+    Matched {
+        rule: Arc<MockRule>,
+        tier: MatchTier,
+        match_reason: &'static str,
+        scenario_id: String,
+        scenario_name: String,
+    },
+    Unmatched {
+        reason: UnmatchedReason,
+        scenario_id: String,
+        scenario_name: String,
+    },
+    ScenarioNotFound {
+        name: String,
+    },
 }
 
-impl RuleMatcher {
-    /// 创建空的匹配器
-    pub fn new() -> Self {
-        Self::default()
+impl MatchResult {
+    pub fn matched_rule(&self) -> Option<&Arc<MockRule>> {
+        match self {
+            MatchResult::Matched { rule, .. } => Some(rule),
+            _ => None,
+        }
     }
+}
 
-    /// 从规则列表构建匹配器索引
-    ///
-    /// # Arguments
-    /// * `rules` - 规则列表
-    ///
-    /// # Returns
-    /// 构建好的匹配器，包含精确匹配 HashMap 和正则匹配列表
-    pub fn build(rules: &HashMap<String, MockRule>) -> Self {
-        let mut exact_match_map = HashMap::new();
-        let mut regex_rules = HashMap::new();
+#[derive(Debug, Clone, Default)]
+pub struct RuleSnapshot {
+    pub service_id: String,
+    pub revision: u64,
+    pub active_scenario_id: String,
+    pub scenarios: Vec<Scenario>,
+    pub rules_by_scenario: HashMap<String, Vec<CompiledRule>>,
+    pub invalid_regex_rule_ids: Vec<String>,
+}
 
-        for rule in rules.values() {
-            if rule.is_regex {
-                // 正则匹配规则
-                if let Ok(regex) = Regex::new(&rule.url_pattern) {
-                    regex_rules.insert(
-                        (rule.url_pattern.clone(), rule.method.to_string()),
-                        CompiledRule {
-                            rule_id: rule.id.clone(),
-                            regex: Some(regex),
-                        },
-                    );
+impl RuleSnapshot {
+    pub fn build(
+        service_id: &str,
+        revision: u64,
+        scenarios: Vec<Scenario>,
+        rules: Vec<MockRule>,
+    ) -> Self {
+        let active = scenarios
+            .iter()
+            .find(|s| s.is_active)
+            .or_else(|| scenarios.iter().find(|s| s.is_default))
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| Scenario::default_id(service_id));
+        let mut rules_by_scenario: HashMap<String, Vec<CompiledRule>> = HashMap::new();
+        let mut invalid_regex_rule_ids = Vec::new();
+        for scenario in &scenarios {
+            rules_by_scenario.entry(scenario.id.clone()).or_default();
+        }
+        for rule in rules {
+            if !rule.enabled {
+                continue;
+            }
+            let rule = Arc::new(rule);
+            let (regex, invalid_regex) = if rule.is_regex {
+                match Regex::new(&rule.url_pattern) {
+                    Ok(re) => (Some(re), false),
+                    Err(_) => {
+                        invalid_regex_rule_ids.push(rule.id.clone());
+                        (None, true)
+                    }
                 }
             } else {
-                // 精确匹配规则
-                exact_match_map.insert(
-                    (rule.url_pattern.clone(), rule.method.to_string()),
-                    rule.id.clone(),
-                );
-            }
+                (None, false)
+            };
+            let compiled = CompiledRule {
+                rule: rule.clone(),
+                regex,
+                invalid_regex,
+            };
+            rules_by_scenario
+                .entry(rule.scenario_id.clone())
+                .or_default()
+                .push(compiled);
         }
-
         Self {
-            exact_match_map,
-            regex_rules,
+            service_id: service_id.to_string(),
+            revision,
+            active_scenario_id: active,
+            scenarios,
+            rules_by_scenario,
+            invalid_regex_rule_ids,
         }
     }
 
-    /// 匹配 URL 和方法对应的规则
-    ///
-    /// # Arguments
-    /// * `method` - HTTP 方法（如 "GET", "POST"）
-    /// * `url` - 请求 URL（不含域名，如 "/api/users?id=1"）
-    /// * `rules` - 规则列表
-    ///
-    /// # Returns
-    /// 匹配到的规则，如果没有匹配则返回 None
-    ///
-    /// # 匹配顺序
-    /// 1. 先尝试精确匹配（HashMap O(1) 查找）
-    /// 2. 再尝试正则匹配（遍历 O(n)）
-    pub fn match_rule<'a>(
+    pub fn active_rules(&self) -> &[CompiledRule] {
+        self.rules_by_scenario
+            .get(&self.active_scenario_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn scenario_by_name(&self, name: &str) -> Option<&Scenario> {
+        self.scenarios.iter().find(|s| s.name == name).or_else(|| {
+            if name == "default" {
+                self.scenarios.iter().find(|s| s.is_default)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn scenario_by_id(&self, id: &str) -> Option<&Scenario> {
+        self.scenarios.iter().find(|s| s.id == id)
+    }
+
+    /// 匹配请求；`scenario_override` 为控制头传入的场景名（P1，已由设置决定是否启用）
+    pub fn match_request(
         &self,
         method: &str,
         url: &str,
-        rules: &'a HashMap<String, MockRule>,
-    ) -> Option<&'a MockRule> {
-        // 提取 URL 路径（不含查询参数）
-        let path = url.split('?').next().unwrap_or(url);
-
-        // 1. 先尝试精确匹配（快速路径）
-        let rule_opt = self
-            .exact_match_map
-            .get(&(path.to_string(), method.to_string()));
-        let rule_opt = if rule_opt.is_some() {
-            rule_opt
-        } else {
-            self.exact_match_map
-                .get(&(path.to_string(), Method::All.to_string()))
+        headers: &BTreeMap<String, Vec<String>>,
+        query: &BTreeMap<String, Vec<String>>,
+        scenario_override: Option<&str>,
+    ) -> MatchResult {
+        let selected: Option<&Scenario> = match scenario_override {
+            Some(name) if !name.is_empty() => match self.scenario_by_name(name) {
+                Some(s) => Some(s),
+                None => {
+                    return MatchResult::ScenarioNotFound {
+                        name: name.to_string(),
+                    };
+                }
+            },
+            _ => self
+                .scenario_by_id(&self.active_scenario_id)
+                .or_else(|| self.scenarios.iter().find(|s| s.is_active))
+                .or_else(|| self.scenarios.iter().find(|s| s.is_default)),
         };
-        if let Some(rule_id) = rule_opt
-            && let Some(rule) = rules.get(rule_id)
-        {
-            return Some(rule);
-        }
-        // 也尝试完整 URL（包含查询参数）的精确匹配
-        if path != url {
-            let rule_opt = self
-                .exact_match_map
-                .get(&(url.to_string(), method.to_string()));
-            let rule_opt = if rule_opt.is_some() {
-                rule_opt
-            } else {
-                self.exact_match_map
-                    .get(&(url.to_string(), Method::All.to_string()))
+        let (scenario_id, scenario_name) = match selected {
+            Some(s) => (s.id.clone(), s.name.clone()),
+            None => (self.active_scenario_id.clone(), "default".to_string()),
+        };
+        let rules = self
+            .rules_by_scenario
+            .get(&scenario_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if rules.is_empty() {
+            return MatchResult::Unmatched {
+                reason: UnmatchedReason::NoRules,
+                scenario_id,
+                scenario_name,
             };
-            if let Some(rule_id) = rule_opt
-                && let Some(rule) = rules.get(rule_id)
-            {
-                return Some(rule);
-            }
         }
+        let path = url.split('?').next().unwrap_or(url);
+        let mut best: Option<BestCandidate> = None;
+        let method_upper = method.to_ascii_uppercase();
+        let mut conditions_failed = false;
+        let mut path_method_candidate = false;
+        let mut had_invalid_regex = false;
 
-        // 2. 再尝试正则匹配
-        for compiled in self.regex_rules.values() {
-            if let Some(rule) = rules.get(&compiled.rule_id) {
-                if !rule.method.matches(method) {
+        for compiled in rules {
+            if compiled.invalid_regex {
+                had_invalid_regex = true;
+                continue;
+            }
+            let rule = &compiled.rule;
+            let base_tier = if rule.is_regex {
+                let Some(regex) = &compiled.regex else {
+                    had_invalid_regex = true;
+                    continue;
+                };
+                if !regex.is_match(path) {
                     continue;
                 }
-
-                if let Some(ref regex) = compiled.regex
-                    && regex.is_match(path)
-                {
-                    return Some(rule);
+                if rule.method == Method::All {
+                    MatchTier::RegexAll
+                } else {
+                    MatchTier::RegexMethod
                 }
+            } else if rule.url_pattern == path {
+                if rule.method == Method::All {
+                    MatchTier::ExactPathAll
+                } else {
+                    MatchTier::ExactPathMethod
+                }
+            } else if rule.url_pattern.contains('?') && rule.url_pattern == url {
+                if rule.method == Method::All {
+                    MatchTier::ExactFullUrlAll
+                } else {
+                    MatchTier::ExactFullUrlMethod
+                }
+            } else {
+                continue;
+            };
+
+            // 方法匹配
+            let method_matches = rule.method.matches(&method_upper);
+            if !method_matches {
+                path_method_candidate = true;
+                continue;
+            }
+            // 条件匹配
+            if !conditions_match(&rule.conditions, headers, query) {
+                conditions_failed = true;
+                continue;
+            }
+            let rank =
+                MatchRankKey::new(rule.priority, base_tier, rule.created_at, rule.id.clone());
+            let better = match &best {
+                None => true,
+                Some((best_rank, _, _)) => rank < *best_rank,
+            };
+            if better {
+                best = Some((rank, rule.clone(), base_tier.reason()));
             }
         }
 
-        None
+        if let Some((rank, rule, reason)) = best {
+            let tier = rank.tier;
+            return MatchResult::Matched {
+                rule,
+                tier,
+                match_reason: reason,
+                scenario_id,
+                scenario_name,
+            };
+        }
+        let reason = if conditions_failed {
+            UnmatchedReason::ConditionsNotMatched
+        } else if path_method_candidate {
+            UnmatchedReason::MethodNotMatched
+        } else if had_invalid_regex {
+            UnmatchedReason::InvalidRegex
+        } else {
+            UnmatchedReason::PathNotMatched
+        };
+        MatchResult::Unmatched {
+            reason,
+            scenario_id,
+            scenario_name,
+        }
+    }
+}
+
+fn conditions_match(
+    conditions: &RuleConditions,
+    headers: &BTreeMap<String, Vec<String>>,
+    query: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    for c in &conditions.headers {
+        if !field_condition_match(c, headers, true) {
+            return false;
+        }
+    }
+    for c in &conditions.query {
+        if !field_condition_match(c, query, false) {
+            return false;
+        }
+    }
+    true
+}
+
+fn field_condition_match(
+    condition: &FieldCondition,
+    source: &BTreeMap<String, Vec<String>>,
+    is_header: bool,
+) -> bool {
+    let name = if is_header {
+        condition.name.to_ascii_lowercase()
+    } else {
+        condition.name.clone()
+    };
+    let values = source.get(&name);
+    match condition.op {
+        ConditionOp::Exists => values.is_some_and(|v| !v.is_empty()),
+        ConditionOp::Equals => {
+            let Some(expected) = &condition.value else {
+                return false;
+            };
+            let Some(values) = values else {
+                return false;
+            };
+            if is_header {
+                let joined = values.join(", ");
+                joined == *expected || values.iter().any(|v| v == expected)
+            } else {
+                values.iter().any(|v| v == expected)
+            }
+        }
+    }
+}
+
+/// 兼容旧 API：直接根据规则列表构建（不含场景）
+pub struct RuleMatcher;
+
+impl RuleMatcher {
+    pub fn build(rules: &HashMap<String, MockRule>) -> RuleSnapshot {
+        let mut list: Vec<MockRule> = rules.values().cloned().collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        let service_id = list
+            .first()
+            .map(|r| r.service_id.clone())
+            .unwrap_or_default();
+        let scenario_id = list
+            .first()
+            .map(|r| r.scenario_id.clone())
+            .unwrap_or_else(|| Scenario::default_id(&service_id));
+        let scenario = Scenario {
+            id: scenario_id.clone(),
+            service_id: service_id.clone(),
+            name: "default".into(),
+            is_default: true,
+            is_active: true,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            rule_count: None,
+            revision: 0,
+        };
+        RuleSnapshot::build(&service_id, 0, vec![scenario], list)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::Method;
+    use crate::domain::{MockResponseSpec, RuleMode};
 
-    fn create_rule(
-        id: &str,
-        pattern: &str,
-        is_regex: bool,
-        method: Method,
-        enabled: bool,
-    ) -> MockRule {
-        MockRule::new(
-            id.to_string(),
-            "service-1".to_string(),
-            pattern.to_string(),
+    fn rule(id: &str, pattern: &str, is_regex: bool, method: Method, priority: i32) -> MockRule {
+        let mut r = MockRule::new(
+            id.into(),
+            "s1".into(),
+            Scenario::default_id("s1"),
+            pattern.into(),
             is_regex,
             method,
-            enabled,
-            false,
-            "{}".to_string(),
+            true,
+            RuleMode::Mock,
+            MockResponseSpec::default(),
+        );
+        r.priority = priority;
+        r.created_at = 100;
+        r
+    }
+
+    fn snapshot(rules: Vec<MockRule>) -> RuleSnapshot {
+        let scenarios = vec![Scenario {
+            id: Scenario::default_id("s1"),
+            service_id: "s1".into(),
+            name: "default".into(),
+            is_default: true,
+            is_active: true,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            rule_count: None,
+            revision: 1,
+        }];
+        RuleSnapshot::build("s1", 1, scenarios, rules)
+    }
+
+    #[test]
+    fn test_exact_beats_regex_and_method_tiers() {
+        let snap = snapshot(vec![
+            rule("regex", r"/api/.*", true, Method::Get, 0),
+            rule("all", "/api/users", false, Method::All, 0),
+            rule("get", "/api/users", false, Method::Get, 0),
+        ]);
+        let headers = BTreeMap::new();
+        let query = BTreeMap::new();
+        let r = snap.match_request("GET", "/api/users", &headers, &query, None);
+        match r {
+            MatchResult::Matched {
+                rule, match_reason, ..
+            } => {
+                assert_eq!(rule.id, "get");
+                assert_eq!(match_reason, "EXACT_PATH_METHOD");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        let r = snap.match_request("POST", "/api/users", &headers, &query, None);
+        match r {
+            MatchResult::Matched {
+                rule, match_reason, ..
+            } => {
+                assert_eq!(rule.id, "all");
+                assert_eq!(match_reason, "EXACT_PATH_ALL");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_priority_overrides_tier() {
+        let mut regex = rule("regex", r"/api/.*", true, Method::Get, 10);
+        regex.priority = 10;
+        let snap = snapshot(vec![
+            regex,
+            rule("exact", "/api/users", false, Method::Get, 0),
+        ]);
+        let r = snap.match_request(
+            "GET",
+            "/api/users",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
             None,
-            false,
-        )
+        );
+        match r {
+            MatchResult::Matched { rule, .. } => assert_eq!(rule.id, "regex"),
+            other => panic!("unexpected: {:?}", other),
+        }
     }
 
     #[test]
-    fn test_exact_match() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "rule-1".to_string(),
-            create_rule("rule-1", "/api/users", false, Method::Get, true),
-        );
-
-        let matcher = RuleMatcher::build(&rules);
-
-        let result = matcher.match_rule("GET", "/api/users", &rules);
-        assert!(result.is_some());
-
-        let result = matcher.match_rule("GET", "/api/users?id=1", &rules);
-        assert!(result.is_some());
-
-        let result = matcher.match_rule("GET", "/api/posts", &rules);
-        assert!(result.is_none());
+    fn test_unmatched_reasons() {
+        let empty = snapshot(vec![]);
+        let headers = BTreeMap::new();
+        let query = BTreeMap::new();
+        assert!(matches!(
+            empty.match_request("GET", "/a", &headers, &query, None),
+            MatchResult::Unmatched {
+                reason: UnmatchedReason::NoRules,
+                ..
+            }
+        ));
+        let snap = snapshot(vec![rule("get", "/a", false, Method::Get, 0)]);
+        assert!(matches!(
+            snap.match_request("POST", "/a", &headers, &query, None),
+            MatchResult::Unmatched {
+                reason: UnmatchedReason::MethodNotMatched,
+                ..
+            }
+        ));
+        assert!(matches!(
+            snap.match_request("GET", "/b", &headers, &query, None),
+            MatchResult::Unmatched {
+                reason: UnmatchedReason::PathNotMatched,
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn test_regex_match() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "rule-1".to_string(),
-            create_rule("rule-1", r"/api/.*", true, Method::All, true),
-        );
-
-        let matcher = RuleMatcher::build(&rules);
-
-        let result = matcher.match_rule("GET", "/api/users", &rules);
-        assert!(result.is_some());
-
-        let result = matcher.match_rule("POST", "/api/posts/123", &rules);
-        assert!(result.is_some());
-
-        let result = matcher.match_rule("GET", "/other", &rules);
-        assert!(result.is_none());
+    fn test_conditions_and_query() {
+        let mut r = rule("c", "/a", false, Method::Get, 0);
+        r.conditions.headers.push(FieldCondition {
+            name: "X-Tenant".into(),
+            op: ConditionOp::Equals,
+            value: Some("t1".into()),
+        });
+        r.conditions.query.push(FieldCondition {
+            name: "v".into(),
+            op: ConditionOp::Exists,
+            value: None,
+        });
+        let snap = snapshot(vec![r]);
+        let mut headers = BTreeMap::new();
+        headers.insert("x-tenant".into(), vec!["t1".into()]);
+        let mut query = BTreeMap::new();
+        query.insert("v".into(), vec!["1".into()]);
+        assert!(matches!(
+            snap.match_request("GET", "/a", &headers, &query, None),
+            MatchResult::Matched { .. }
+        ));
+        headers.insert("x-tenant".into(), vec!["t2".into()]);
+        assert!(matches!(
+            snap.match_request("GET", "/a", &headers, &query, None),
+            MatchResult::Unmatched {
+                reason: UnmatchedReason::ConditionsNotMatched,
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn test_method_match() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "rule-1".to_string(),
-            create_rule("rule-1", "/api/users", false, Method::Post, true),
-        );
-
-        let matcher = RuleMatcher::build(&rules);
-
-        // POST 匹配
-        let result = matcher.match_rule("POST", "/api/users", &rules);
-        assert!(result.is_some());
-
-        // GET 不匹配
-        let result = matcher.match_rule("GET", "/api/users", &rules);
-        assert!(result.is_none());
+    fn test_invalid_regex_does_not_crash() {
+        let snap = snapshot(vec![rule("bad", "([a-z", true, Method::Get, 0)]);
+        assert!(matches!(
+            snap.match_request("GET", "/a", &BTreeMap::new(), &BTreeMap::new(), None),
+            MatchResult::Unmatched {
+                reason: UnmatchedReason::InvalidRegex,
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn test_all_method() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "rule-1".to_string(),
-            create_rule("rule-1", "/api/users", false, Method::All, true),
-        );
-
-        let matcher = RuleMatcher::build(&rules);
-
-        // ALL 匹配所有方法
-        assert!(matcher.match_rule("GET", "/api/users", &rules).is_some());
-        assert!(matcher.match_rule("POST", "/api/users", &rules).is_some());
-        assert!(matcher.match_rule("PUT", "/api/users", &rules).is_some());
-        assert!(matcher.match_rule("DELETE", "/api/users", &rules).is_some());
+    fn test_scenario_override_not_found() {
+        let snap = snapshot(vec![]);
+        assert!(matches!(
+            snap.match_request(
+                "GET",
+                "/a",
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                Some("missing")
+            ),
+            MatchResult::ScenarioNotFound { .. }
+        ));
     }
 
     #[test]
-    fn test_disabled_rule() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "rule-1".to_string(),
-            create_rule("rule-1", "/api/users", false, Method::Get, false),
-        );
-
-        let matcher = RuleMatcher::build(&rules);
-
-        let result = matcher.match_rule("GET", "/api/users", &rules);
-        assert!(result.is_some());
+    fn test_exact_duplicate_newest_created_at_wins() {
+        let mut old = rule("rule-old", "/api/users", false, Method::Get, 0);
+        old.created_at = 100;
+        let mut new = rule("rule-new", "/api/users", false, Method::Get, 0);
+        new.created_at = 200;
+        let snap = snapshot(vec![old, new]);
+        let headers = BTreeMap::new();
+        let query = BTreeMap::new();
+        match snap.match_request("GET", "/api/users", &headers, &query, None) {
+            MatchResult::Matched { rule, .. } => assert_eq!(rule.id, "rule-new"),
+            other => panic!("unexpected: {:?}", other),
+        }
     }
 
     #[test]
-    fn test_exact_match_priority() {
-        // 精确匹配应该优先于正则匹配
-        let mut rules = HashMap::new();
-        rules.insert(
-            "rule-exact".to_string(),
-            create_rule("rule-exact", "/api/users", false, Method::Get, true),
-        );
-        rules.insert(
-            "rule-regex".to_string(),
-            create_rule("rule-regex", r"/api/.*", true, Method::Get, true),
-        );
-
-        let matcher = RuleMatcher::build(&rules);
-
-        let result = matcher.match_rule("GET", "/api/users", &rules);
-        assert!(result.is_some());
-        // 应该匹配精确匹配的规则
-        assert_eq!(result.unwrap().id, "rule-exact");
-    }
-
-    #[test]
-    fn test_exact_match_method_priority() {
-        // 对应请求方法优先于ALL
-        let mut rules = HashMap::new();
-        rules.insert(
-            "rule-get".to_string(),
-            create_rule("rule-get", "/api/users", false, Method::Get, true),
-        );
-        rules.insert(
-            "rule-all".to_string(),
-            create_rule("rule-all", r"/api/users", false, Method::All, true),
-        );
-
-        let matcher = RuleMatcher::build(&rules);
-
-        let result = matcher.match_rule("GET", "/api/users", &rules);
-        assert!(result.is_some());
-        // 应该匹配精确匹配的规则
-        assert_eq!(result.unwrap().id, "rule-get");
-    }
-
-    #[test]
-    fn test_regex_pattern() {
-        let mut rules = HashMap::new();
-        // 匹配 /api/users/ 后面跟数字
-        rules.insert(
-            "rule-1".to_string(),
-            create_rule("rule-1", r"/api/users/\d+", true, Method::Get, true),
-        );
-
-        let matcher = RuleMatcher::build(&rules);
-
-        let result = matcher.match_rule("GET", "/api/users/123", &rules);
-        assert!(result.is_some());
-
-        let result = matcher.match_rule("GET", "/api/users/abc", &rules);
-        assert!(result.is_none());
+    fn test_regex_overlap_newest_wins_and_priority_overrides() {
+        let mut a = rule("rule-a", r"/api/.*", true, Method::Get, 0);
+        a.created_at = 100;
+        let mut b = rule("rule-b", r"/api/users", true, Method::Get, 0);
+        b.created_at = 200;
+        let mut p = rule("rule-p", r"/api/.*", true, Method::Get, 5);
+        p.created_at = 50;
+        let snap = snapshot(vec![a, b, p]);
+        let headers = BTreeMap::new();
+        let query = BTreeMap::new();
+        match snap.match_request("GET", "/api/users", &headers, &query, None) {
+            MatchResult::Matched { rule, .. } => assert_eq!(rule.id, "rule-p"),
+            other => panic!("unexpected: {:?}", other),
+        }
+        // 同优先级时较新者（created_at 大）胜
+        let mut snap2 = snapshot(vec![
+            {
+                let mut r = rule("older", r"/api/.*", true, Method::Get, 0);
+                r.created_at = 100;
+                r
+            },
+            {
+                let mut r = rule("newer", r"/api/users", true, Method::Get, 0);
+                r.created_at = 200;
+                r
+            },
+        ]);
+        let _ = &mut snap2;
+        match snap2.match_request("GET", "/api/users", &headers, &query, None) {
+            MatchResult::Matched { rule, .. } => assert_eq!(rule.id, "newer"),
+            other => panic!("unexpected: {:?}", other),
+        }
     }
 }

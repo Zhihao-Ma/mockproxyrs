@@ -18,48 +18,76 @@
 /**
  * MCP 服务器配置弹窗
  *
- * 启停 MCP 服务器、设置端口与自动启动，并提供 AI 客户端接入方式的配置片段：
- * - HTTP：直连桌面应用内的 MCP 端点（支持 Streamable HTTP 的客户端）
- * - stdio：通过 mockproxyrs-mcp 桥接程序（只支持子进程方式拉起服务器的客户端）
- * - 「复制给 Agent」：一段自然语言指令，贴给能自行配置 MCP 的 AI Agent（如 Claude Code）即可完成接入
+ * 启停 MCP 服务器、设置端口与自动启动（DB 持久化），并提供 AI 客户端接入配置片段。
  */
-import { computed } from "vue";
+import { computed, reactive, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { DocumentCopy } from "@element-plus/icons-vue";
 import { useMcpStore } from "@/stores";
 
 const store = useMcpStore();
 
+/** 本地草稿：打开弹窗或保存后与 store 同步 */
+const draft = reactive({
+  port: store.defaultPort,
+  autoStart: true,
+});
+
+watch(
+  () => store.dialogVisible,
+  (visible) => {
+    if (visible) {
+      draft.port = store.port;
+      draft.autoStart = store.autoStart;
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => [store.port, store.autoStart] as const,
+  ([port, autoStart]) => {
+    draft.port = port;
+    draft.autoStart = autoStart;
+  },
+);
+
+const dirty = computed(
+  () => draft.port !== store.port || draft.autoStart !== store.autoStart,
+);
+
+const effectivePort = computed(() => store.status.port ?? store.port);
+const endpointUrl = computed(() => store.status.url ?? `http://127.0.0.1:${effectivePort.value}/mcp`);
+
 const httpConfig = computed(() =>
   JSON.stringify(
     {
       mcpServers: {
-        mockproxyrs: { type: "http", url: `http://127.0.0.1:${store.prefs.port}/mcp` },
+        mockproxyrs: { type: "http", url: endpointUrl.value },
       },
     },
     null,
-    2
-  )
+    2,
+  ),
 );
 
 const stdioConfig = computed(() =>
   JSON.stringify(
     {
       mcpServers: {
-        mockproxyrs: { command: "/path/to/mockproxyrs-mcp", args: ["--port", String(store.prefs.port)] },
+        mockproxyrs: {
+          command: "/path/to/mockproxyrs-mcp",
+          args: ["--port", String(effectivePort.value)],
+        },
       },
     },
     null,
-    2
-  )
+    2,
+  ),
 );
 
-/**
- * 给 Agent 的一段话：包含它完成接入所需的全部信息（是什么、怎么连、连上后怎么验证）。
- * 走 HTTP，不依赖本地构建桥接程序；端口用当前设置。
- */
 const agentPrompt = computed(() => {
-  const url = `http://127.0.0.1:${store.prefs.port}/mcp`;
+  const url = endpointUrl.value;
   return [
     "请把下面这个 MCP 服务器加到你的 MCP 配置里（Streamable HTTP 传输）：",
     "",
@@ -83,10 +111,27 @@ async function copy(text: string) {
     ElMessage({ message: "复制失败，请手动选择文本复制", type: "error" });
   }
 }
+
+async function savePrefs() {
+  if (!dirty.value) return;
+  try {
+    await store.updatePrefs({ port: draft.port, autoStart: draft.autoStart });
+    ElMessage({ message: "MCP 设置已保存", type: "success" });
+  } catch {
+    // 错误已由 API 层提示
+  }
+}
+
+async function handleStart() {
+  await store.start().catch(() => {});
+}
+
+async function handleStop() {
+  await store.stop().catch(() => {});
+}
 </script>
 
 <template>
-  <!-- 挂到 body：侧边栏的 backdrop-filter 会形成独立层叠上下文，不脱离会被右侧内容区遮挡 -->
   <el-dialog
     v-model="store.dialogVisible"
     title="MCP 服务器"
@@ -96,36 +141,49 @@ async function copy(text: string) {
   >
     <div class="mcp-section">
       <div class="mcp-status-row">
-        <div class="status-badge" :class="{ active: store.running }">
-          {{ store.running ? "运行中" : "已停止" }}
+        <div class="status-badge" :class="{ active: store.running, error: !store.running && !!store.status.lastError }">
+          {{ store.running ? "运行中" : store.status.lastError ? "启动失败" : "已停止" }}
         </div>
-        <code v-if="store.status.url" class="mcp-endpoint">{{ store.status.url }}</code>
+        <code v-if="store.running && store.status.url" class="mcp-endpoint">{{ store.status.url }}</code>
+        <span v-if="store.running" class="mcp-tools">工具数：{{ store.status.toolCount }}</span>
+      </div>
+
+      <div v-if="store.status.lastError" class="mcp-error">
+        最后错误：{{ store.status.lastError }}
       </div>
 
       <el-form label-position="top" class="mcp-form">
-        <el-form-item label="监听端口">
+        <el-form-item label="监听端口（仅 127.0.0.1）">
           <el-input-number
-            v-model="store.prefs.port"
+            v-model="draft.port"
             :min="1024"
             :max="65535"
             :step="1"
             controls-position="right"
-            :disabled="store.running"
-            placeholder="27120"
+            :placeholder="String(store.defaultPort)"
           />
-          <span v-if="store.running" class="mcp-hint">停止后可修改端口</span>
+          <span v-if="store.running && dirty && draft.port !== store.port" class="mcp-hint">
+            保存后将以新端口重启
+          </span>
         </el-form-item>
         <el-form-item>
           <div class="mcp-switch-row">
-            <el-switch v-model="store.prefs.autoStart" />
-            <span class="mcp-switch-label">启动应用时自动开启 MCP 服务器</span>
+            <el-switch v-model="draft.autoStart" />
+            <span class="mcp-switch-label">启动应用时自动开启 MCP 服务器（默认开启）</span>
           </div>
         </el-form-item>
       </el-form>
 
       <div class="mcp-actions">
-        <el-button v-if="!store.running" type="primary" @click="store.start()">启动</el-button>
-        <el-button v-else type="danger" @click="store.stop()">停止</el-button>
+        <el-button :disabled="!dirty" :loading="store.loading && dirty" @click="savePrefs">
+          保存设置
+        </el-button>
+        <el-button v-if="!store.running" type="primary" :loading="store.loading" @click="handleStart">
+          启动
+        </el-button>
+        <el-button v-else type="danger" :loading="store.loading" @click="handleStop">
+          停止
+        </el-button>
       </div>
     </div>
 
@@ -177,7 +235,6 @@ async function copy(text: string) {
 </template>
 
 <style scoped>
-/* 弹窗壳层（.el-dialog / .el-dialog__body）由 ElDialog 渲染且挂到了 body，scoped 命中不了，见文件底部全局样式 */
 .mcp-section + .mcp-section {
   margin-top: 20px;
   padding-top: 20px;
@@ -188,7 +245,8 @@ async function copy(text: string) {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
 }
 
 .status-badge {
@@ -204,6 +262,28 @@ async function copy(text: string) {
 .status-badge.active {
   background: rgba(52, 199, 89, 0.12);
   color: #34c759;
+}
+
+.status-badge.error {
+  background: rgba(255, 59, 48, 0.12);
+  color: #ff3b30;
+}
+
+.mcp-error {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fef0f0;
+  border: 1px solid #fde2e2;
+  color: #f56c6c;
+  font-size: 12px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.mcp-tools {
+  font-size: 12px;
+  color: #86868b;
 }
 
 .mcp-endpoint {
@@ -245,6 +325,7 @@ async function copy(text: string) {
 .mcp-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 12px;
 }
 
 .mcp-actions .el-button {
@@ -312,7 +393,6 @@ async function copy(text: string) {
   white-space: pre;
 }
 
-/* 自然语言段落：允许自动换行，不然横向滚动很难读 */
 .mcp-config__code--text {
   white-space: pre-wrap;
   word-break: break-word;
@@ -334,14 +414,11 @@ async function copy(text: string) {
 }
 </style>
 
-<!-- 弹窗壳层样式：el-dialog 挂到 body 后 scoped 命中不了，需全局 -->
 <style>
-/* 内容超高时只滚动弹窗内部，而不是整个遮罩层：限制总高度，头尾固定，内容区自适应滚动 */
 .mcp-dialog {
   display: flex !important;
   flex-direction: column !important;
   max-height: 84vh !important;
-  /* 默认 margin-top 为 15vh，叠加限高后会超出视口导致遮罩层仍可滚动 */
   margin: 8vh auto 0 !important;
 }
 

@@ -12,134 +12,179 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 事件发射器类型定义
+//! 事件采集输入、广播事件与变更事件定义
 
-use crate::domain::{MockRule, ResponseEvent};
-use crate::error::Result;
 use serde::{Deserialize, Serialize};
-use std::pin::Pin;
 
-/// 事件发射器 trait
-///
-/// 定义事件推送接口，不同平台可提供不同实现：
-///
-/// - Tauri 应用使用 `TauriChannelEmitter`
-/// - 测试环境使用 `NoopEmitter`
-pub trait EventEmitter: Send + Sync {
-    /// 发送事件
-    ///
-    /// 返回异步 Future，支持非阻塞事件推送。
-    fn emit(&self, event: ResponseEvent) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+use crate::domain::{
+    MockResponseSpec, MockRule, MockServiceDetail, NacosRegistrationState, RedactionConfig,
+    RequestEvent, RuleGroupSummary, Scenario,
+};
+
+/// 代理构造的事件草稿（含原始字节，供 EventService::capture 统一脱敏/截断）
+#[derive(Debug, Clone)]
+pub struct EventDraft {
+    pub event: RequestEvent,
+    pub request_body_raw: hyper::body::Bytes,
+    pub response_body_raw: hyper::body::Bytes,
+    pub request_content_type: Option<String>,
+    pub response_content_type: Option<String>,
+    pub service_redaction: Option<RedactionConfig>,
 }
 
-/// 空实现
-///
-/// 用于测试或不需要事件推送的场景，调用 `emit` 时不执行任何操作。
+/// 代理/回调同步投递事件的接口（实现内部 non-blocking、不得 await）
+pub trait EventSink: Send + Sync {
+    fn capture(&self, draft: EventDraft);
+}
+
+/// 空实现（测试/无事件服务）
 #[derive(Debug, Clone, Copy, Default)]
-pub struct NoopEmitter;
+pub struct NoopEventSink;
 
-impl EventEmitter for NoopEmitter {
-    fn emit(&self, _event: ResponseEvent) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        // 什么都不做
-        Box::pin(async { Ok(()) })
-    }
+impl EventSink for NoopEventSink {
+    fn capture(&self, _draft: EventDraft) {}
 }
 
-/// 规则变更事件（从后端推送）
-///
-/// 规则被任一入口（桌面端、MCP、将来的 web 端）新增或修改后推送完整规则，
-/// 被删除后只推送 ID。前端据此局部刷新，使多个页面同时编辑时能看到彼此的改动。
-///
-/// 服务启停状态的变化也走这条常驻通道（[`RuleChangeEvent::ServiceRunning`]），
-/// 前端据此更新运行状态显示（侧边栏闪电图标、规则页状态徽标），
-/// 调用方（桌面按钮、将来的 MCP 工具）无需各自记得刷新。
+/// 控制层变更广播（Tauri/MCP/未来 SSE 共用）
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum RuleChangeEvent {
-    /// 新增或更新：携带仓库中的最新完整规则
-    Updated { rule: MockRule },
-    /// 删除
-    #[serde(rename_all = "camelCase")]
-    Deleted { rule_id: String, service_id: String },
-    /// 服务启动或停止
-    #[serde(rename_all = "camelCase")]
-    ServiceRunning { service_id: String, running: bool },
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChangeEvent {
+    RuleUpdated {
+        rule: MockRule,
+        revision: u64,
+    },
+    RuleDeleted {
+        rule_id: String,
+        service_id: String,
+        revision: u64,
+    },
+    /// 批量启用/禁用（分组或服务全部）：轻量补丁，不携带完整规则
+    BatchEnabled {
+        service_id: String,
+        rule_ids: Vec<String>,
+        enabled: bool,
+        revision: u64,
+    },
+    /// 清空服务规则（保留分组）：轻量事件，不携带规则列表
+    RulesCleared {
+        service_id: String,
+        revision: u64,
+    },
+    /// 新建规则分组
+    RuleGroupCreated {
+        group: RuleGroupSummary,
+    },
+    /// 重命名规则分组
+    RuleGroupUpdated {
+        group: RuleGroupSummary,
+    },
+    /// 删除规则分组（两种语义共用）；delete_rules=true 时 rule_ids 为被删规则
+    RuleGroupDeleted {
+        group_id: String,
+        service_id: String,
+        delete_rules: bool,
+        rule_ids: Vec<String>,
+        revision: u64,
+    },
+    ScenarioChanged {
+        service_id: String,
+        scenarios: Vec<Scenario>,
+        revision: u64,
+    },
+    ServiceStateChanged {
+        service: MockServiceDetail,
+    },
+    ServiceDeleted {
+        service_id: String,
+    },
+    SettingsChanged {
+        settings: crate::domain::AppSettingsView,
+    },
+    ProfilesChanged,
+    NacosStateChanged {
+        service_id: Option<String>,
+        connection_id: Option<String>,
+    },
+    NacosRegistration {
+        service_id: String,
+        registration: NacosRegistrationState,
+    },
+    McpStateChanged {
+        running: bool,
+        port: u16,
+        error: Option<String>,
+    },
+    EventsCleared {
+        deleted: u64,
+    },
 }
 
-/// 规则变更事件发射器 trait
-///
-/// 与 [`EventEmitter`]（请求/响应事件，随网络监控录制开关）分开：规则变更通道由应用
-/// 启动时常驻订阅，不依赖录制状态。
-pub trait RuleChangeEmitter: Send + Sync {
-    /// 发送规则 / 服务变更事件
-    fn emit_rule_change(
-        &self,
-        event: RuleChangeEvent,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
-}
-
-/// 规则变更事件的空实现
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoopRuleChangeEmitter;
-
-impl RuleChangeEmitter for NoopRuleChangeEmitter {
-    fn emit_rule_change(
-        &self,
-        _event: RuleChangeEvent,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async { Ok(()) })
+/// 录制事件 -> 响应规格（保留编码/charset/有序重复头，REC-03）
+pub fn event_to_response_spec(
+    event: &RequestEvent,
+) -> std::result::Result<MockResponseSpec, String> {
+    let status = event
+        .response_status
+        .ok_or_else(|| "event has no response status".to_string())?;
+    if event.response_body_omitted {
+        return Err("event body was omitted during capture (raw mode or unsafe redaction)".into());
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_noop_emitter() {
-        let emitter = NoopEmitter;
-        let event = ResponseEvent::new(
-            "test-service".to_string(),
-            "Test Service".to_string(),
-            "http://example.com/api".to_string(),
-            Some("http://example.com/api".to_string()),
-            "ALL".to_string(),
-            false,
-            None,
-            false,
-            false,
-            "response".to_string(),
-            None,
-        );
-        // NoopEmitter should always return Ok
-        let result = emitter.emit(event).await;
-        assert!(result.is_ok());
+    let hop_by_hop: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+    ];
+    let mut content_type: Option<String> = None;
+    let mut headers = Vec::new();
+    for h in &event.response_headers {
+        let lower = h.name.to_ascii_lowercase();
+        if lower == "content-type" {
+            if content_type.is_none() {
+                content_type = Some(h.value.clone());
+            }
+            continue;
+        }
+        if hop_by_hop.contains(&lower.as_str()) {
+            continue;
+        }
+        headers.push(h.clone());
     }
-
-    #[tokio::test]
-    async fn test_rule_change_event_serializes_with_type_tag() {
-        let event = RuleChangeEvent::Deleted {
-            rule_id: "r1".to_string(),
-            service_id: "s1".to_string(),
-        };
-        let json = serde_json::to_value(&event).unwrap();
-        assert_eq!(json["type"], "deleted");
-        assert_eq!(json["ruleId"], "r1");
-        assert_eq!(json["serviceId"], "s1");
-
-        let emitter = NoopRuleChangeEmitter;
-        assert!(emitter.emit_rule_change(event).await.is_ok());
-    }
-
-    #[test]
-    fn test_service_running_event_serializes_with_type_tag() {
-        let event = RuleChangeEvent::ServiceRunning {
-            service_id: "s1".to_string(),
-            running: true,
-        };
-        let json = serde_json::to_value(&event).unwrap();
-        assert_eq!(json["type"], "serviceRunning");
-        assert_eq!(json["serviceId"], "s1");
-        assert_eq!(json["running"], true);
-    }
+    let (body_encoding, body) = match event.response_body_encoding {
+        crate::domain::BodyEncoding::Base64 => (
+            crate::domain::BodyEncoding::Base64,
+            event.response_body.clone().unwrap_or_default(),
+        ),
+        crate::domain::BodyEncoding::Text => (
+            crate::domain::BodyEncoding::Text,
+            event.response_body.clone().unwrap_or_default(),
+        ),
+    };
+    let charset = match event.response_body_encoding {
+        crate::domain::BodyEncoding::Text => Some(
+            event
+                .response_body_charset
+                .unwrap_or(crate::domain::Charset::Utf8),
+        ),
+        crate::domain::BodyEncoding::Base64 => event.response_body_charset,
+    };
+    Ok(MockResponseSpec {
+        kind: crate::domain::ResponseKind::Static,
+        status,
+        headers,
+        content_type,
+        charset,
+        body_encoding,
+        body,
+    })
 }

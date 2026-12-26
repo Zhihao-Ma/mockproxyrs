@@ -17,59 +17,73 @@
 /**
  * 网络监控状态管理
  *
- * 管理请求日志的存储和展示：
- * - recording: 是否正在录制
- * - logData: 请求日志列表（最新在前，最多承载 2×MAX_LOG_DATA）
- * - logDataView: 仅展示前 MAX_LOG_DATA 条
+ * 事件始终由后端 EventService 记录；这里只维护页面上的实时列表：
+ * - paused: 暂停/继续实时刷新（不影响后端持久化）
+ * - logData: RequestEvent 列表（最新在前）
  */
 
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
-import type { ResponseEvent } from "@/types";
+import type { RequestEvent } from "@/types";
 
-/** 展示的日志条数上限（logData 实际可承载 2 倍，超出后一次性截断） */
-const MAX_LOG_DATA = 50;
+/** 页面保留的日志条数上限 */
+const MAX_LOG_DATA = 200;
 
 export const useNetworkStore = defineStore("network", () => {
-  /** 是否正在录制 */
-  const recording = ref(false);
+  /** 暂停实时刷新 */
+  const paused = ref(false);
 
-  /** 请求日志列表（最新在前，最多承载 2×MAX_LOG_DATA） */
-  const logData = ref<ResponseEvent[]>([]);
+  /** 事件列表（最新在前） */
+  const logData = ref<RequestEvent[]>([]);
 
-  /** 仅展示前 MAX_LOG_DATA 条（最新请求在前） */
+  /** 事件列表视图（最新在前，最多 MAX_LOG_DATA 条） */
   const logDataView = computed(() => logData.value.slice(0, MAX_LOG_DATA));
 
-  /** 切换录制状态 */
-  function toggleRecording() {
-    recording.value = !recording.value;
+  function togglePaused() {
+    paused.value = !paused.value;
   }
 
-  /**
-   * 添加日志记录（最新在前）。
-   *
-   * 平时直接 unshift 到头部；累计达到 2 倍上限时，一次性截断尾部
-   * （最旧的部分），只保留前 MAX_LOG_DATA 条。把"每次 push 都清理"
-   * 摊销成"每 MAX 条才清理一次"。
-   */
-  function pushLogData(data: ResponseEvent) {
+  /** 收到实时事件：暂停时忽略（后端仍在记录，恢复后可重新查询） */
+  function pushLogData(data: RequestEvent) {
+    if (paused.value) return;
     logData.value.unshift(data);
-    if (logData.value.length >= 2 * MAX_LOG_DATA) {
+    if (logData.value.length > MAX_LOG_DATA) {
       logData.value.splice(MAX_LOG_DATA);
     }
   }
 
-  /** 清空所有日志 */
+  /** 用查询结果替换列表 */
+  function setLogData(items: RequestEvent[]) {
+    logData.value = items.slice(0, MAX_LOG_DATA);
+  }
+
+  /** 追加历史分页（去重，保持最新在前顺序） */
+  function appendLogData(items: RequestEvent[]) {
+    const existing = new Set(logData.value.map((e) => e.id));
+    for (const item of items) {
+      if (!existing.has(item.id)) {
+        existing.add(item.id);
+        logData.value.push(item);
+      }
+    }
+    if (logData.value.length > MAX_LOG_DATA) {
+      logData.value.splice(MAX_LOG_DATA);
+    }
+  }
+
+  /** 清空本地列表 */
   function clearLogData() {
     logData.value = [];
   }
 
   return {
-    recording,
+    paused,
     logData,
     logDataView,
-    toggleRecording,
+    togglePaused,
     pushLogData,
+    setLogData,
+    appendLogData,
     clearLogData,
   };
 });

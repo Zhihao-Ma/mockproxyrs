@@ -4,31 +4,44 @@
 
 ## 项目简介
 
-Mockproxyrs 是一个跨平台的代理与 Mock 工具，采用模块化架构设计，目前仅支持桌面应用。核心功能使用 Rust 编写，确保高性能和内存安全。
+Mockproxyrs 是一个跨平台的本地反向代理与 Mock 工具，前端开发和后端联调（Spring Cloud + Nacos 微服务）都能使用。核心逻辑是平台无关的 Rust 库 `core`，桌面端只做外壳。
 
 ### 工作方式
 
-Mockproxyrs 在本机监听一个端口，把收到的请求按规则处理：命中 Mock 规则的返回预设响应，其余转发到目标地址并把响应原样返回。使用时需要**主动把请求指向 Mockproxyrs 的监听地址**（例如把前端项目的 API base URL 改成 `http://127.0.0.1:8080`）。
+Mockproxyrs 在本机监听端口，把收到的请求按「服务 → 场景 → 规则」处理：命中规则按规则的处理模式（`mock` / `forward` / `record` / `mock_and_record`）返回结构化 Mock 响应、转发真实上游、转发并录制真实响应，或返回 Mock 同时转发并记录真实响应；未命中规则时透传到上游；没有上游时返回 404 结构化错误。使用时**主动把请求指向 Mockproxyrs 的监听地址**（改前端 API base URL、Feign `url` 配置，或把 mockproxy 注册为 Nacos 实例让调用方零改动）。
 
 ```mermaid
 sequenceDiagram
     participant C as 客户端
     participant P as Mockproxyrs
-    participant T as 目标服务器
+    participant T as 真实上游（fixed URL / Nacos 发现）
 
-    Note over C: API 地址指向 Mockproxyrs 的监听地址
+    Note over C: API 地址指向 Mockproxyrs 或注册进 Nacos
     C->>P: 发起请求
+    P->>P: 选择服务激活场景 → 按优先级匹配规则
 
-    alt 命中 Mock 规则（按 URL + 方法匹配）
-        P-->>C: 返回预设响应（JSON 或 JS 脚本生成）
-    else 命中规则，且开启「转发并记录」
+    alt 命中规则 mode=mock
+        P-->>C: 结构化 Mock 响应（状态码/头/编码/base64 或 JS 脚本）
+    else 命中规则 mode=forward
         P->>T: 转发真实请求
-        T-->>P: 真实响应（记录到网络监控）
-        P-->>C: 仍返回预设响应
-    else 未命中规则
+        T-->>P: 真实响应
+        P-->>C: 原样返回真实响应
+    else 命中规则 mode=record
+        P->>T: 转发真实请求
+        T-->>P: 真实响应
+        P-->>C: 原样返回真实响应
+        P->>P: 保存录制事件，可在网络监控一键转规则/变体
+    else 命中规则 mode=mock_and_record
+        P->>T: 转发真实请求
+        T-->>P: 真实响应
+        P->>P: 记录真实响应（可转规则/变体）
+        P-->>C: 仍返回规则 Mock 响应
+    else 未命中规则（且服务有上游）
         P->>T: 透传请求
         T-->>P: 真实响应
         P-->>C: 原样返回真实响应
+    else 未命中且无上游
+        P-->>C: 404 结构化错误并记录事件
     end
 ```
 
@@ -141,30 +154,32 @@ npm run build
 平台无关的核心功能实现，采用领域驱动设计：
 
 **domain - 领域模型**
-- `MockService` - Mock 服务配置，定义监听地址和目标地址
-- `MockServiceDetail` - 服务详情，包含运行状态
-- `MockRule` - Mock 规则，支持 URL 模式、正则匹配、启用/禁用、转发记录等
-- `ServiceStatus` - 服务运行状态
-- `ResponseEvent` - 响应事件，用于推送到前端展示
+- `MockService` / `MockServiceDetail` - 服务配置：`key`、`listenAddr`、`upstream`（none / fixed URL / Nacos）、`profileId`、`nacosRegister`、脱敏配置、运行状态与 `boundAddr`
+- `MockRule` - 规则：场景、优先级、方法（ALL/GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS）、`mode`（mock/forward/record/mock_and_record）、条件、延迟、故障注入、结构化 `response` 与响应变体
+- `MockResponseSpec` - 统一响应模型：`status`、`headers`、`contentType`、`charset`（utf-8/gbk/gb18030）、`bodyEncoding`（text/base64）、`body`
+- `Scenario` - 场景（每服务一个 `default`，同时只有一个激活场景）
+- `RequestEvent` - 请求事件（含安全投影/脱敏/截断标记）
+- `BankProfile` / `KeyRefMeta` - 银行类第三方 Profile 与密钥引用（密钥只存本地 secret store，不可读回）
 
-**proxy - 代理服务器**
-- `ProxyServer` - 本地反向代理服务器，处理请求转发和 Mock 响应
-- `RuleMatcher` - 规则匹配器，根据 URL 匹配 Mock 规则
-- `RuleStore` - 规则与服务的统一存取入口：写仓库并同步到运行中的服务，IPC 命令与 MCP 共用
-- `UpstreamClient` - 上游客户端，负责转发请求到目标服务器，支持http、https
+**control - 控制层**
+- `ControlService` - 桌面 IPC 与 MCP 共用的唯一控制门面：服务生命周期、规则/响应集/场景、事件查询、导入导出、Profile/KeyRef、Nacos、设置、MCP 状态；不依赖 Tauri，可在测试中直接使用
 
-**mcp - MCP 服务器**
-- `McpTools` - 工具定义与执行（服务/规则/响应集的查询与增删改）
-- `McpHttpServer` - Streamable HTTP 传输，随桌面应用运行在本机回环地址
-- `handle_message` - JSON-RPC 消息分发，传输无关
+**proxy - 代理运行时**
+- `ProxyServer` - 监听请求，按快照匹配规则，执行脚本/故障/转发/录制，并采集事件
+- `RuleMatcher` / `RuleSnapshot` - 6 档确定性匹配（精确 path/method → 精确 path/ALL → 精确完整 URL → 正则），再按 `priority` 与创建顺序决胜
+- `UpstreamClient` - 上游客户端（rustls 纯 Rust TLS），支持超时与证书校验开关，返回 502/504 等结构化错误
+
+**mock - 脚本引擎**
+- `ScriptEngine` - QuickJS 引擎，按请求隔离执行并带超时/并发控制
+- `crypto` host API - SHA-256/SHA-1、HMAC-SHA256、Base64/Hex、AES-CBC/PKCS7、RSA PKCS#1 签名验签与加解密、UTF-8/GBK/GB18030 编解码；密钥仅通过 KeyRef 引用
 
 **event - 事件系统**
-- `EventEmitter` - 事件发射器 trait，由不同平台实现
-- `NoopEmitter` - 空实现，用于测试或不需要事件推送的场景
+- `EventService` - 异步有界队列 + 持久化 + 查询/计数/清空/导出 + 脱敏与安全投影 + 保留策略
+- `ChangeEvent` - 规则/场景/服务/设置/Nacos/MCP 状态变更广播（Tauri Channel 与未来 SSE 共用）
 
 **repository - 数据存储**
-- `MockRepository` - 数据仓库 trait，定义服务与规则的 CRUD 接口
-- `SqliteRepository` - SQLite 实现，支持数据持久化
+- `MockRepository` - 数据仓库 trait，定义服务/规则/场景/变体/事件/Profile/KeyRef/Nacos 连接/设置等 CRUD
+- `SqliteRepository` - SQLite 实现，迁移 009–013 覆盖 M1 新模型、旧数据迁移、规则分组与 mock_and_record 模式
 
 ### desktop - 桌面应用
 
@@ -185,20 +200,29 @@ Vue 3 单页应用：
 
 ### 代理配置
 
-代理服务支持以下配置项：
+一个 MockService 对应一个监听端口（一个 Nacos serviceName 对应一个 MockService）：
 
-服务名称：用于区分
-监听地址：代理服务的监听地址
-目标地址：代理服务器监听后转发的目标地址
-
+- **编辑服务弹窗**：基础区只保留服务名称、监听地址、目标地址（留空=仅 Mock，填写=固定上游，带目标地址历史）；服务 Key、Nacos 服务发现、Profile 与网络、Nacos 注册、服务级脱敏收进「高级设置」（默认收起，已有高级配置时自动展开并显示摘要）
+- **服务标识 key**：稳定标识，YAML 导入导出/Nacos 注册用它做引用
+- **监听地址 listenAddr**：如 `127.0.0.1:18081`（`port=0` 时由系统分配并在 `boundAddr` 显示）
+- **上游 upstream**：`none`（纯 Mock）/ `fixed(url)`（固定目标）/ `nacos(connectionId, serviceName, namespace, group)`（从 Nacos 发现健康实例，自动排除 metadata `mockproxy=true` 的实例与自身）
+- **Profile**：关联银行类第三方 Profile（默认字符集、密钥引用、可选回调）
+- **Nacos 注册**：默认关闭；启用时把本服务以临时实例注册进个人/测试 namespace/group（metadata `mockproxy=true`）。生产环境（environment=prod）硬阻断，使用共享默认 namespace/group 需显式 `allowSharedTarget` 确认
+- **脱敏**：服务级脱敏只追加规则，不削弱内置敏感头
 
 ### Mock 规则
-接口名称：可选，仅用于规则列表与规则卡的展示，不参与匹配；留空则显示 URL。右键规则列表项或收起态规则卡可重命名，展开态规则卡内也有「接口名称」输入框
-启用：是否启用规则，启用状态将返回mock响应，未启用直接请求目标地址并返回
-转发并记录：启用状态下，开关打开将请求目标地址并记录真实响应然后返回mock响应
-方法：请求方法get、post等
-url匹配模式：路径，可含参数如：/api/data；开启正则模式则填写正则表达式
-mock响应：启用状态将返回mock响应
+- **接口名称**：可选，仅作展示，不参与匹配
+- **规则分组**：规则列表标题右侧 `+` 新建分组；支持拖拽规则进/出分组、右键重命名或移动到分组；删除分组可选「保留规则（移至未分组）」或「同时删除组内规则」；Mock 规则页按分组展示，支持「展示全部 / 仅展示当前分组」筛选、分组三态批量启用、未分组区固定排在最后；清空规则保留分组
+- **冲突校验**：同一场景、条件指纹相同的已启用规则存在精确重复、正则同模式重复时提示错误（非阻断，可有意保留；跨场景/条件不同不误报），精确规则按全序确实先于正则命中时作为低优先级提示；报告带参与规则明细、所属场景与实际生效规则，界面提供总览条、行内标记与一键定位。匹配/冲突的优先顺序统一为：`priority` 降序 → 6 档匹配顺序 → `createdAt` 降序（较新者优先）→ `id` 降序
+- **启用**：禁用规则不参与匹配（不会遮住后续规则）
+- **处理模式 mode**：`mock`（返回 Mock 响应）/ `forward`（转发上游原样返回）/ `record`（转发上游原样返回并录制可供转规则的响应）/ `mock_and_record`（返回规则 Mock 响应，同时同步转发真实上游并记录真实响应；无上游或上游失败时客户端仍收到 Mock，事件记录 NO_ROUTE/上游错误）。旧字段 `forward_and_record` 已移除（显式传入返回 `LEGACY_FIELD_REMOVED`），旧行为改用 `mock_and_record`；旧数据迁移仍带 `requiresModeChoice` 标记，需选择模式后才能启用
+- **方法**：ALL / GET / POST / PUT / PATCH / DELETE / HEAD / OPTIONS
+- **URL 匹配**：精确 path 或正则（开启正则后对 path 做部分匹配）
+- **优先级 priority**：数字越大越优先
+- **条件**：按 Header / Query 附加条件（P1 折叠区）
+- **延迟与故障**：`delayMs`；故障类型 `status_error` / `timeout` / `connection_reset` 等
+- **场景**：规则归属某一场景；切换服务激活场景立即生效，无需重启
+- **结构化响应**：状态码（100–599）、响应头（保留重复头）、Content-Type、charset（UTF-8/GBK/GB18030）、bodyEncoding（text/base64）、body；默认响应与响应变体共用同一模型
 
 #### 响应集与响应类型
 
@@ -216,33 +240,52 @@ mock响应：启用状态将返回mock响应
 
 变体独立于规则自身字段保存：编辑 URL、开关等不会动到响应集，通过 MCP 或其它页面改的变体也会实时同步到当前页面（正在编辑、尚未保存的规则除外）。
 
-Mock 规则的 URL 匹配语义（按优先级，命中即停）：
-1. 非正则：请求 **path**（`?` 之前）与 urlPattern **完全相等**（不是前缀匹配，`/api/users` 不会命中 `/api/users/123`）；同一 urlPattern 下精确方法优先于 ALL
-2. 非正则：含 query 的**完整 URL** 与 urlPattern 完全相等（如 `/api/users?id=1`）；精确方法优先于 ALL
-3. 正则：对 path 做**部分匹配**（不锚定首尾，`/api/users` 会命中 `/api/users/123` 和 `/api/users-admin`，要全路径匹配请写 `^...$`）；多条正则同时命中时取哪条**不确定**，请让正则互不重叠
+Mock 规则的 URL 匹配语义（确定性 6 档，命中即停）：
+1. 精确 path + 精确方法
+2. 精确 path + ALL
+3. 精确完整 URL（含 query）+ 精确方法
+4. 精确完整 URL + ALL
+5. 正则（对 path 部分匹配）+ 精确方法
+6. 正则 + ALL
 
-注意：`enabled=false` 的规则**仍参与匹配**并会遮住后面的规则，只是命中后按透传处理。同一 urlPattern + method 的两条精确规则，后保存的覆盖先保存的。
+同档内按 `priority` 降序，再按 `createdAt` 降序（较新者优先）/`id` 降序确定性决胜，结果恒定可复现；禁用规则不参与匹配；重复匹配条件允许保存，由 `list_rule_conflicts` / 规则页冲突提示非阻断展示。正则对 path 做部分匹配（`/api/users` 会命中 `/api/users/123`，要全路径请写 `^...$`）。
 
 ### 网络监控
-录制功能将记录经过代理服务的真实响应以及mock响应。
-1. 若有真实响应，应用按钮可以新增规则、更新规则，将规则mock响应设置为本次真实响应
-2. 若有匹配中规则可以直接跳转到规则页
+每次经过代理的请求都会生成事件并持久化（默认保留 7 天且最多 10000 条），可按服务/规则/模式/状态码/时间/未命中原因过滤与分页。事件默认脱敏（Authorization/Cookie/Set-Cookie 等敏感头与可配置 JSON 字段/正则），原始模式默认关闭且需显式确认；MCP 返回始终是安全投影。
+
+1. 录制模式下的事件可一键「从事件创建规则」或「应用到响应集」，保留状态码/头/body 字节、charset、encoding 与故障/延迟等字段
+2. 命中规则的事件可直接跳转到规则页；未命中事件显示 `unmatchedReason`
 
 ### MCP（AI 接入）
 
 桌面应用内置 MCP（Model Context Protocol）服务器，AI 客户端接入后可直接查询服务、对规则和响应集增删改查；
 变更与界面上操作完全等价，对运行中的代理服务即时生效。
 
-在侧边栏底部点击「MCP」打开配置面板：设置端口（默认 27120）、启动/停止服务器、设置是否随应用自动启动，并复制客户端配置：
+在侧边栏底部点击「MCP」打开配置面板：设置端口、启动/停止服务器、设置是否随应用自动启动，并复制客户端配置：
 
-- **HTTP（推荐）**：适用于支持 Streamable HTTP 传输的客户端（如 Claude Code、Cursor），直连 `http://127.0.0.1:27120/mcp`
+- **HTTP（推荐）**：适用于支持 Streamable HTTP 传输的客户端（如 Claude Code、Cursor），直连 `http://127.0.0.1:<端口>/mcp`（release 默认 27120，dev 构建默认 27121，数据目录与端口均隔离，可同时运行）
 - **stdio（桥接）**：适用于只支持子进程方式拉起服务器的客户端。先构建桥接程序 `cargo build -p mockproxyrs-mcp`，
-  客户端配置中的 `command` 指向产物路径 `target/debug/mockproxyrs-mcp`，它会将 stdio 的 JSON-RPC 转发到桌面应用的 HTTP 端点
+  客户端配置中的 `command` 指向产物路径 `target/debug/mockproxyrs-mcp`，它会将 stdio 的 JSON-RPC 转发到桌面应用的 HTTP 端点（debug 构建默认 27121）
 
-两种方式都要求桌面应用处于运行状态且已启动 MCP 服务器；服务器仅监听本机回环地址。
+M1 起 MCP 服务器**默认随应用启动**（DB 持久化偏好，默认端口见上，只监听 127.0.0.1），无需手工开启；端口被占用时状态中显示 `lastError`。桌面应用为单实例运行：重复启动只会唤起已有主窗口（不新建进程/窗口、不重复初始化日志/DB/端口），关闭主窗口即退出应用并释放代理与 MCP 端口（含 macOS）。
 
-可用工具：`list_services`、`list_rules`、`get_rule`、`create_rule`、`update_rule`、`set_rule_enabled`、`delete_rule`、
-`list_response_variants`、`add_response_variant`、`select_response_variant`、`delete_response_variant`。
+可用工具（按域分组，详见 `tools/list` 与 `initialize.instructions`）：
+- 服务：`list_services`、`get_service`、`create_service`、`update_service`、`delete_service`、`start_service`、`stop_service`、`restart_service`
+- 规则/响应集：`list_rules`、`get_rule`、`create_rule`、`update_rule`、`set_rule_enabled`、`set_rule_mode`、`set_rule_fault`、`delete_rule`、`list_response_variants`、`add_response_variant`、`update_response_variant`、`rename_response_variant`、`select_response_variant`、`delete_response_variant`（规则 DTO 含 `groupId`/`createdAt`；`create_rule` 可传 `group_id`；`update_rule` 不改分组归属）
+- 规则分组与批量：`list_rule_groups`、`create_rule_group`、`rename_rule_group`、`delete_rule_group`（`delete_rules` 默认 false）、`set_rule_group`、`set_rule_group_enabled`、`set_service_rules_enabled`、`list_rule_conflicts`
+- 场景：`list_scenarios`、`create_scenario`、`rename_scenario`、`delete_scenario`、`activate_scenario`、`clone_scenario`
+- 事件：`query_events`、`count_events`、`get_event`、`clear_events`、`export_events`、`convert_event_to_rule`
+- 导入导出：`export_config`、`import_config`（YAML/JSON）
+- Nacos：`list_nacos_connections`、`upsert_nacos_connection`、`delete_nacos_connection`、`test_nacos_connection`、`get_nacos_status`、`retry_nacos_registration`
+- Profile/密钥：`list_profiles`、`upsert_profile`、`delete_profile`、`list_key_refs`、`upsert_key_ref`、`delete_key_ref`、`test_key_ref`、`trigger_callback`
+- 设置/运行时：`get_settings`、`update_settings`、`get_runtime_status`
+
+## 接入文档
+
+- [第三方接口通过配置覆盖 Base URL（Feign / RestTemplate / WebClient / SDK / Vite）](./docs/guides/third-party-base-url.md)
+- [Nacos 2.3.0 本地接入与 Spring Boot 2.7 demo（含 NAS 隔离环境、鉴权、advertise_ip、故障隔离）](./docs/guides/nacos-local.md)
+- [银行类 Profile 合成模板与测试向量（AC-15：RSA/SHA-256、XML+GBK+HMAC）](./docs/design/templates/README.md)
+- [M1 验证报告与验收证据](./docs/verification/m1-verification-report.md)
 
 ## 开发指南
 

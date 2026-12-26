@@ -2,8 +2,8 @@
 import { ref, reactive, onMounted } from "vue";
 import { useRouter, useRoute } from "vue-router";
 import { ElMessage } from "element-plus";
-import { listServices, addService, subscribeRuleChanges } from "@/api";
-import type { MockServiceDetail, RuleChangeEvent } from "@/types";
+import { listServices, createService, subscribeRuleChanges } from "@/api";
+import type { ChangeEvent, MockServiceDetail, NacosRegistrationState, ServiceState } from "@/types";
 import { useLayoutStore, useMcpStore } from "@/stores";
 import McpDialog from "./McpDialog.vue";
 
@@ -12,6 +12,7 @@ const layoutStore = useLayoutStore();
 const mcpStore = useMcpStore();
 const dialogVisible = ref(false);
 const services = ref<MockServiceDetail[]>([]);
+const creating = ref(false);
 
 const form = reactive({
   name: "",
@@ -27,30 +28,18 @@ const initForm = {
 
 const route = useRoute();
 const activeMenu = computed(() => {
-  const serviceId = route.query.id
+  if (route.path === "/settings") return "/settings";
+  if (route.path === "/network") return "-1";
+  const serviceId = route.query.id;
   if (serviceId) {
-    return serviceId + ''
+    return serviceId + "";
   }
-  return '-1'
-})
+  return "-1";
+});
 
-/**
- * 是否在服务配置页（/proxy）：该页存在规则列表侧边栏，按钮文案为「规则列表」；
- * 其他页（如 /network）按钮文案为「展开/收起」。
- */
 const isProxyRoute = computed(() => route.path === "/proxy");
-
-/**
- * navbar 收窄状态：全局持久（navVisible），跨路由保持；
- * navVisible=true 时 navbar 收窄为精简宽，两页一致，避免切换突兀。
- */
 const isNarrow = computed(() => layoutStore.navVisible);
 
-/**
- * 底部按钮配置：同一状态在不同页面含义不同。
- * - 规则页：控制规则列表显隐，文案固定「规则列表」。
- * - 其他页：控制 navbar 宽窄，navVisible=true（收窄）→「展开」，false（全宽）→「收起」。
- */
 const toggleBtn = computed(() => {
   if (isProxyRoute.value) {
     return {
@@ -85,29 +74,129 @@ function closeDialog() {
 }
 
 async function handleAddService() {
-  await addService({
-    name: form.name,
-    listenAddr: form.listenAddr,
-    targetUrl: form.targetUrl,
-  });
-  dialogVisible.value = false;
-  resetForm();
-  await loadServices();
-  ElMessage({
-    message: "新增成功！",
-    type: "success",
-  });
+  if (!form.name.trim()) {
+    ElMessage({ message: "请输入服务名称", type: "warning" });
+    return;
+  }
+  if (!form.listenAddr.trim()) {
+    ElMessage({ message: "请输入监听地址", type: "warning" });
+    return;
+  }
+  creating.value = true;
+  try {
+    const upstream = form.targetUrl.trim()
+      ? ({ type: "fixed", url: form.targetUrl.trim() } as const)
+      : ({ type: "none" } as const);
+    const created = await createService({
+      name: form.name.trim(),
+      listenAddr: form.listenAddr.trim(),
+      upstream,
+    });
+    dialogVisible.value = false;
+    resetForm();
+    await loadServices();
+    ElMessage({ message: "新增成功！", type: "success" });
+    if (created.id) {
+      router.push({ path: "/proxy", query: { id: created.id, _t: Date.now() } });
+    }
+  } catch {
+    // 错误已由 API 层提示
+  } finally {
+    creating.value = false;
+  }
 }
 
 async function loadServices() {
   services.value = await listServices();
 }
 
-/** 服务启停后只更新对应条目的运行状态，不重拉整个列表 */
-function onServiceChange(event: RuleChangeEvent) {
-  if (event.type !== "serviceRunning") return;
-  const item = services.value.find((s) => s.id === event.serviceId);
-  if (item) item.running = event.running;
+function serviceStateLabel(state: ServiceState): string {
+  switch (state) {
+    case "running":
+      return "运行中";
+    case "starting":
+      return "启动中";
+    case "stopping":
+      return "停止中";
+    case "error":
+      return "错误";
+    default:
+      return "已停止";
+  }
+}
+
+function nacosStateLabel(reg: NacosRegistrationState | null): string {
+  if (!reg) return "";
+  switch (reg.state) {
+    case "disabled":
+      return "";
+    case "pending":
+      return "Nacos 注册等待中";
+    case "registering":
+      return "Nacos 注册中";
+    case "registered":
+      return reg.heartbeatDegraded ? "Nacos 已注册（心跳降级）" : "Nacos 已注册";
+    case "retrying":
+      return `Nacos 注册重试中（第 ${reg.attempts} 次）: ${reg.lastError}`;
+    case "deregistering":
+      return "Nacos 注销中";
+    case "error":
+      return `Nacos 注册失败: ${reg.code} ${reg.message}`;
+  }
+}
+
+function nacosDotClass(reg: NacosRegistrationState | null): string {
+  if (!reg || reg.state === "disabled") return "";
+  switch (reg.state) {
+    case "registered":
+      return reg.heartbeatDegraded ? "is-warn" : "is-ok";
+    case "error":
+    case "retrying":
+      return "is-error";
+    default:
+      return "is-pending";
+  }
+}
+
+function upsertService(service: MockServiceDetail) {
+  const idx = services.value.findIndex((s) => s.id === service.id);
+  if (idx >= 0) {
+    services.value[idx] = service;
+  } else {
+    services.value.push(service);
+  }
+}
+
+/** 服务/设置/MCP 变更事件：局部刷新，避免整页重载 */
+function onServiceChange(event: ChangeEvent) {
+  switch (event.type) {
+    case "serviceStateChanged":
+      upsertService(event.service);
+      break;
+    case "serviceDeleted":
+      services.value = services.value.filter((s) => s.id !== event.serviceId);
+      break;
+    case "nacosRegistration": {
+      const item = services.value.find((s) => s.id === event.serviceId);
+      if (item) item.nacosRegistration = event.registration;
+      break;
+    }
+    case "nacosStateChanged":
+      loadServices().catch(() => {});
+      break;
+    case "settingsChanged":
+      mcpStore.applySettings(event.settings);
+      break;
+    case "mcpStateChanged":
+      mcpStore.applyChange({
+        running: event.running,
+        port: event.port,
+        error: event.error,
+      });
+      break;
+    default:
+      break;
+  }
 }
 
 function handleSelect(index: string) {
@@ -115,7 +204,11 @@ function handleSelect(index: string) {
     router.push({ path: "/network" });
     return;
   }
-  const item = services.value.filter((s) => s.id === index)?.[0];
+  if (index === "/settings") {
+    router.push({ path: "/settings" });
+    return;
+  }
+  const item = services.value.find((s) => s.id === index);
   if (item) {
     router.push({ path: "/proxy", query: { id: item.id, _t: Date.now() } });
   } else {
@@ -124,11 +217,9 @@ function handleSelect(index: string) {
 }
 
 onMounted(async () => {
-  loadServices();
-  // 服务启停状态实时同步（桌面按钮与将来的 MCP 工具共用同一事件）
-  await subscribeRuleChanges(onServiceChange);
-  // MCP 服务器状态同步/自动开启
-  mcpStore.init();
+  loadServices().catch(() => {});
+  // 常驻订阅变更事件（服务状态/设置/MCP 等）
+  await subscribeRuleChanges(onServiceChange).catch(() => {});
 });
 </script>
 
@@ -149,15 +240,23 @@ onMounted(async () => {
         <el-menu-item index="-1">
           <div class="menu-item-content">
             <span class="menu-icon">🌐</span>
-            <span class="menu-text">Network</span>
+            <span class="menu-text">网络监控</span>
           </div>
         </el-menu-item>
-        <el-menu-item v-for="(item, _index) in services" :key="item.id" :index="item.id + ''">
+        <el-menu-item index="/settings">
           <div class="menu-item-content">
-            <!-- 闪电：运行中实心，未运行只描边（中间透明），区分服务是否已启动 -->
+            <span class="menu-icon">⚙️</span>
+            <span class="menu-text">设置</span>
+          </div>
+        </el-menu-item>
+        <el-menu-item v-for="item in services" :key="item.id" :index="item.id + ''">
+          <div
+            class="menu-item-content"
+            :title="`${item.name} · ${serviceStateLabel(item.state)}${item.nacosRegistration ? ' · ' + nacosStateLabel(item.nacosRegistration) : ''}`"
+          >
             <svg
               class="menu-icon menu-icon--bolt"
-              :class="{ 'is-running': item.running }"
+              :class="{ 'is-running': item.running, 'is-error': item.state === 'error' }"
               viewBox="0 0 24 24"
               width="16"
               height="16"
@@ -166,24 +265,28 @@ onMounted(async () => {
               <path d="M13 2 L4.5 13.5 H11 L10 22 L19.5 10.5 H13 Z" />
             </svg>
             <span class="menu-text">{{ item.name }}</span>
+            <span
+              v-if="nacosDotClass(item.nacosRegistration)"
+              class="nacos-dot"
+              :class="nacosDotClass(item.nacosRegistration)"
+            ></span>
           </div>
         </el-menu-item>
       </el-menu>
     </div>
 
-    <!-- 底部按钮：同一状态按页面区分语义（规则页=规则列表，其他页=展开/收起） -->
     <div class="sidebar-footer">
       <button
         class="mcp-btn"
-        :class="{ 'is-running': mcpStore.running }"
+        :class="{ 'is-running': mcpStore.running, 'is-error': !!mcpStore.status.lastError }"
         type="button"
-        title="MCP 服务器（AI 接入）"
+        :title="mcpStore.status.lastError ? `MCP 错误: ${mcpStore.status.lastError}` : 'MCP 服务器（AI 接入）'"
         @click="mcpStore.openDialog()"
       >
         <span class="mcp-btn__dot"></span>
         <span class="mcp-btn__text">MCP</span>
         <span v-if="!isNarrow" class="mcp-btn__state">
-          {{ mcpStore.running ? `:${mcpStore.status.port}` : '未启动' }}
+          {{ mcpStore.running ? `:${mcpStore.status.port}` : mcpStore.status.lastError ? "异常" : "已停止" }}
         </span>
       </button>
       <button
@@ -200,25 +303,25 @@ onMounted(async () => {
     <McpDialog />
 
     <teleport to="body">
-        <el-dialog v-model="dialogVisible" title="新建 Mock 服务" width="480px" @close="closeDialog">
+      <el-dialog v-model="dialogVisible" title="新建 Mock 服务" width="480px" @close="closeDialog">
         <el-form :model="form" label-position="top" class="dialog-form">
-            <el-form-item label="服务名称">
+          <el-form-item label="服务名称">
             <el-input v-model="form.name" placeholder="输入服务名称" />
-            </el-form-item>
-            <el-form-item label="监听地址">
+          </el-form-item>
+          <el-form-item label="监听地址">
             <el-input v-model="form.listenAddr" placeholder="127.0.0.1:8080" />
-            </el-form-item>
-            <el-form-item label="目标地址">
+          </el-form-item>
+          <el-form-item label="目标地址（可选，固定上游）">
             <el-input v-model="form.targetUrl" placeholder="https://example.com" />
-            </el-form-item>
+          </el-form-item>
         </el-form>
         <template #footer>
-            <div class="dialog-footer">
+          <div class="dialog-footer">
             <el-button @click="dialogVisible = false">取消</el-button>
-            <el-button type="primary" @click="handleAddService">创建</el-button>
-            </div>
+            <el-button type="primary" :loading="creating" @click="handleAddService">创建</el-button>
+          </div>
         </template>
-        </el-dialog>
+      </el-dialog>
     </teleport>
   </el-aside>
 </template>
@@ -252,7 +355,6 @@ onMounted(async () => {
   overflow-y: auto;
 }
 
-/* 收窄态：减少内边距，缩小 logo */
 .aside.is-narrow .sidebar-header {
   padding: 24px 16px;
 }
@@ -265,7 +367,6 @@ onMounted(async () => {
   padding: 16px 10px;
 }
 
-/* 底部切换按钮区 */
 .sidebar-footer {
   padding: 12px;
   border-top: 1px solid rgba(0, 0, 0, 0.06);
@@ -274,7 +375,6 @@ onMounted(async () => {
   gap: 8px;
 }
 
-/* MCP 状态入口 */
 .mcp-btn {
   width: 100%;
   height: 36px;
@@ -308,6 +408,10 @@ onMounted(async () => {
 .mcp-btn.is-running .mcp-btn__dot {
   background: #34c759;
   box-shadow: 0 0 6px rgba(52, 199, 89, 0.6);
+}
+
+.mcp-btn.is-error:not(.is-running) .mcp-btn__dot {
+  background: #ff3b30;
 }
 
 .mcp-btn__state {
@@ -392,14 +496,15 @@ onMounted(async () => {
   align-items: center;
   gap: 10px;
   width: 100%;
+  min-width: 0;
 }
 
 .menu-icon {
   font-size: 16px;
   opacity: 0.8;
+  flex-shrink: 0;
 }
 
-/* 服务闪电图标：未运行只描边（填充透明），运行中实心填充 */
 .menu-icon--bolt {
   flex-shrink: 0;
   fill: none;
@@ -415,9 +520,40 @@ onMounted(async () => {
   opacity: 0.9;
 }
 
+.menu-icon--bolt.is-error {
+  stroke: #ff3b30;
+  color: #ff3b30;
+  opacity: 1;
+}
+
 .menu-text {
   font-size: 14px;
   font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nacos-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-left: auto;
+  flex-shrink: 0;
+  background: #d2d2d7;
+}
+
+.nacos-dot.is-ok {
+  background: #34c759;
+}
+
+.nacos-dot.is-warn,
+.nacos-dot.is-pending {
+  background: #ff9f0a;
+}
+
+.nacos-dot.is-error {
+  background: #ff3b30;
 }
 
 .dialog-form {

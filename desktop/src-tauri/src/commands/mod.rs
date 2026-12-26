@@ -1,7 +1,26 @@
 mod app;
+mod channels;
+mod events;
+mod groups;
 mod mcp;
-mod mock;
+mod nacos;
+mod parse;
+mod profiles;
+mod rules;
+mod scenarios;
+mod service;
+mod settings;
+mod transfer;
 
 pub use app::*;
+pub use channels::*;
+pub use events::*;
+pub use groups::*;
 pub use mcp::*;
-pub use mock::*;
+pub use nacos::*;
+pub use profiles::*;
+pub use rules::*;
+pub use scenarios::*;
+pub use service::*;
+pub use settings::*;
+pub use transfer::*;

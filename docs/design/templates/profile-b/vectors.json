@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "profileKey": "bank-b",
+  "description": "Profile B synthetic vectors: XML + GBK + HMAC-SHA256. Test-only key; never use in real environments.",
+  "testOnly": true,
+  "keys": {
+    "keyRefs": {
+      "hmac-key": {
+        "keyType": "raw_secret",
+        "format": "raw_base64",
+        "value": "ASNFZ4mrze8BI0VniavN7w==",
+        "algorithmHint": "HMAC-SHA256"
+      }
+    }
+  },
+  "requests": [
+    {
+      "name": "valid-gbk-xml",
+      "method": "POST",
+      "path": "/api/profile-b/notify",
+      "headers": {
+        "Content-Type": "application/xml;charset=GBK",
+        "X-Timestamp": "1767225600",
+        "X-Signature": "DVfj/yOLA0fIt9SCyDCkXWWVR5XLTWIOSS39XZNI7Mg="
+      },
+      "requestBodyText": "<?xml version=\"1.0\" encoding=\"GBK\"?><request><msgId>MSG-001</msgId><content>测试银行报文</content></request>",
+      "requestBodyGbkBase64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iR0JLIj8+PHJlcXVlc3Q+PG1zZ0lkPk1TRy0wMDE8L21zZ0lkPjxjb250ZW50PrLiytTS+NDQsajOxDwvY29udGVudD48L3JlcXVlc3Q+",
+      "expectedStatus": 200,
+      "expectedContentType": "application/xml; charset=GBK",
+      "expectedResponseBodyText": "<?xml version=\"1.0\" encoding=\"GBK\"?><response><code>0000</code><msgId>MSG-001</msgId><echo>测试银行报文</echo></response>",
+      "expectedResponseGbkBase64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iR0JLIj8+PHJlc3BvbnNlPjxjb2RlPjAwMDA8L2NvZGU+PG1zZ0lkPk1TRy0wMDE8L21zZ0lkPjxlY2hvPrLiytTS+NDQsajOxDwvZWNobz48L3Jlc3BvbnNlPg==",
+      "expectedSignatureHeader": "N8wo8T9bk+E+shLsUkGtxTIo4PLYagt04+dSarWHIeM="
+    },
+    {
+      "name": "invalid-signature",
+      "method": "POST",
+      "path": "/api/profile-b/notify",
+      "headers": {
+        "Content-Type": "application/xml;charset=GBK",
+        "X-Timestamp": "1767225600",
+        "X-Signature": "AAAA"
+      },
+      "requestBodyText": "<?xml version=\"1.0\" encoding=\"GBK\"?><request><msgId>MSG-001</msgId><content>测试银行报文</content></request>",
+      "requestBodyGbkBase64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iR0JLIj8+PHJlcXVlc3Q+PG1zZ0lkPk1TRy0wMDE8L21zZ0lkPjxjb250ZW50PrLiytTS+NDQsajOxDwvY29udGVudD48L3JlcXVlc3Q+",
+      "expectedStatus": 401,
+      "expectedContentType": "application/xml; charset=GBK",
+      "expectedResponseBodyText": "<?xml version=\"1.0\" encoding=\"GBK\"?><response><code>B401</code><message>invalid signature</message></response>",
+      "expectedResponseGbkBase64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iR0JLIj8+PHJlc3BvbnNlPjxjb2RlPkI0MDE8L2NvZGU+PG1lc3NhZ2U+aW52YWxpZCBzaWduYXR1cmU8L21lc3NhZ2U+PC9yZXNwb25zZT4=",
+      "expectedSignatureHeader": "GkKznYrXbRuHNKahwunlVlprIdJmNDxwT2hX1n4nJkM="
+    }
+  ],
+  "primitives": {
+    "hmacSha256": {
+      "keyBase64": "ASNFZ4mrze8BI0VniavN7w==",
+      "dataGbkBase64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iR0JLIj8+PHJlcXVlc3Q+PG1zZ0lkPk1TRy0wMDE8L21zZ0lkPjxjb250ZW50PrLiytTS+NDQsajOxDwvY29udGVudD48L3JlcXVlc3Q+",
+      "expectedBase64": "DVfj/yOLA0fIt9SCyDCkXWWVR5XLTWIOSS39XZNI7Mg=",
+      "note": "HMAC is computed over raw GBK bytes, not UTF-8 text."
+    },
+    "charsetRoundTrip": {
+      "charset": "gbk",
+      "text": "<?xml version=\"1.0\" encoding=\"GBK\"?><request><msgId>MSG-001</msgId><content>测试银行报文</content></request>",
+      "gbkBase64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iR0JLIj8+PHJlcXVlc3Q+PG1zZ0lkPk1TRy0wMDE8L21zZ0lkPjxjb250ZW50PrLiytTS+NDQsajOxDwvY29udGVudD48L3JlcXVlc3Q+"
+    }
+  }
+}

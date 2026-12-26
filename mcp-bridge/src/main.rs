@@ -18,13 +18,13 @@
 //! 从 stdin 逐行读取 JSON-RPC 消息，转发给桌面应用内运行的 MCP HTTP 端点，
 //! 再把响应写回 stdout。自身不持有任何规则逻辑，因此需要桌面应用处于运行状态且已启动 MCP 服务器。
 //!
-//! 用法：`mockproxyrs-mcp [--port <端口>]`，端口默认与桌面应用一致（27120）。
+//! 用法：`mockproxyrs-mcp [--port <端口>]`，端口默认与同构建模式的桌面应用一致
+//! （release 27120，debug/dev 27121）。
 //! stdout 只输出 JSON-RPC 响应，日志一律走 stderr。
 
-use http_body_util::{BodyExt, Full};
+use hyper::Method;
 use hyper::body::Bytes;
-use hyper::header::CONTENT_TYPE;
-use hyper::{Method, Request};
+use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderMap, HeaderValue};
 use mockproxyrs_core::mcp::{DEFAULT_MCP_PORT, endpoint_url};
 use mockproxyrs_core::proxy::UpstreamClient;
 use serde_json::{Value, json};
@@ -94,27 +94,52 @@ async fn main() {
 }
 
 /// 把一条 JSON-RPC 文本 POST 到桌面应用的 MCP 端点，返回响应正文
+///
+/// 显式携带 `Host: 127.0.0.1:<port>` 以满足 MCP 传输安全校验（MCP-06）。
 async fn forward(client: &UpstreamClient, target: &str, body: &str) -> Result<String, String> {
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/mcp")
-        .header(CONTENT_TYPE, "application/json")
-        .header("accept", "application/json, text/event-stream")
-        .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
-        .map_err(|e| e.to_string())?;
-
+    let host = target.trim_start_matches("http://");
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    headers.insert(
+        HOST,
+        HeaderValue::from_str(host).map_err(|e| format!("invalid host header: {}", e))?,
+    );
+    let url = format!("{}/mcp", target);
     let resp = client
-        .forward(req, target)
+        .simple_request(
+            Method::POST,
+            &url,
+            headers,
+            Some(Bytes::copy_from_slice(body.as_bytes())),
+            true,
+            5000,
+            30000,
+            32 * 1024 * 1024,
+        )
         .await
         .map_err(|e| e.to_string())?;
-    let (parts, body) = resp.into_parts();
-    let bytes = body.collect().await.map_err(|e| e.to_string())?.to_bytes();
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-
-    if parts.status.is_success() {
+    let text = String::from_utf8_lossy(&resp.body).into_owned();
+    if (200..300).contains(&resp.status) {
         Ok(text)
     } else {
-        Err(format!("HTTP {} {}", parts.status, text))
+        // 403 Host/Origin 等错误回可读 JSON-RPC 错误提示
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
+                let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                if code.is_empty() && msg.is_empty() {
+                    None
+                } else {
+                    Some(format!("{}: {}", code, msg))
+                }
+            })
+            .unwrap_or_else(|| text.clone());
+        Err(format!("HTTP {} {}", resp.status, detail))
     }
 }
 
@@ -191,22 +216,13 @@ mod tests {
         assert_eq!(v["error"]["message"], "boom");
     }
 
-    /// 桥接转发走真实 HTTP：进程内启动 MCP 服务器，验证请求回包与通知无正文
+    /// 桥接转发走真实 HTTP：进程内启动 MCP 服务器，验证 Host 头通过、请求回包与通知无正文
     #[tokio::test]
     async fn test_forward_against_running_mcp_server() {
-        use mockproxyrs_core::event::NoopRuleChangeEmitter;
         use mockproxyrs_core::mcp::{McpHttpServer, McpTools};
-        use mockproxyrs_core::proxy::RuleStore;
-        use mockproxyrs_core::repository::SqliteRepository;
-        use std::collections::HashMap;
+        use std::sync::Weak;
 
-        let repo = Arc::new(SqliteRepository::in_memory().unwrap());
-        let services = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-        let tools = Arc::new(McpTools::new(Arc::new(RuleStore::new(
-            repo,
-            services,
-            Arc::new(NoopRuleChangeEmitter),
-        ))));
+        let tools = Arc::new(McpTools::new(Weak::new()));
         let server = McpHttpServer::start("127.0.0.1:0".parse().unwrap(), tools)
             .await
             .unwrap();
@@ -223,6 +239,17 @@ mod tests {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["id"], 1);
         assert_eq!(v["result"], json!({}));
+
+        // tools/list 在无 ControlService 时仍可用（工具定义不依赖控制层）
+        let body = forward(
+            &client,
+            &target,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        )
+        .await
+        .unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["result"]["tools"].as_array().unwrap().len() >= 50);
 
         // 通知对应 202 无正文
         let body = forward(
@@ -243,6 +270,6 @@ mod tests {
         .await;
         assert!(err.is_err());
 
-        server.shutdown_tx.send(true).unwrap();
+        server.stop(std::time::Duration::from_secs(1)).await;
     }
 }

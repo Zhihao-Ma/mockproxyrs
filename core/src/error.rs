@@ -51,6 +51,10 @@ pub enum MockproxyrsError {
     #[error("Already exists: {0}")]
     AlreadyExists(String),
 
+    /// 业务校验失败（参数或关联关系不合法）
+    #[error("Validation error: {0}")]
+    Validation(String),
+
     /// 服务未运行
     #[error("Service not running: {0}")]
     ServiceNotRunning(String),
@@ -75,9 +79,49 @@ pub enum MockproxyrsError {
     #[error("Channel error: {0}")]
     Channel(String),
 
-    /// JS 脚本错误（语法、运行时、超时、返回值校验等）
+    /// JS 脚本错误（语法、运行时、返回值校验等）
     #[error("Script error: {0}")]
     Script(String),
+
+    /// 脚本超时
+    #[error("Script timeout: {0}")]
+    ScriptTimeout(String),
+
+    /// 脚本并发额度耗尽/排队超时
+    #[error("Script busy: {0}")]
+    ScriptBusy(String),
+
+    /// 脚本或配置返回无效响应
+    #[error("Invalid response: {0}")]
+    InvalidResponse(String),
+
+    /// 参数无效
+    #[error("Invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// 密码学/编码操作失败
+    #[error("Crypto failed: {0}")]
+    Crypto(String),
+
+    /// 密钥引用不存在
+    #[error("Key ref not found: {0}")]
+    KeyRefNotFound(String),
+
+    /// 密钥材料不存在
+    #[error("Secret not found: {0}")]
+    SecretNotFound(String),
+
+    /// 不支持的算法
+    #[error("Unsupported algorithm: {0}")]
+    UnsupportedAlgorithm(String),
+
+    /// 不支持的密钥格式
+    #[error("Unsupported key format: {0}")]
+    UnsupportedKeyFormat(String),
+
+    /// PKCS#12 解析/MAC/口令错误
+    #[error("Invalid PKCS12: {0}")]
+    InvalidPkcs12(String),
 
     /// 未知错误
     #[error("Unknown error: {0}")]

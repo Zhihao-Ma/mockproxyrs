@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 安装 Node.js（适配你的项目：前端在 web/）
+      # 安装 Node.js（前端在 web/）
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -46,8 +46,11 @@ jobs:
       - name: Install frontend deps
         run: cd desktop && npm install
 
-      - name: Type check
-        run: cd web && npx tsc --noEmit
+      - name: Frontend type check
+        run: cd web && npm run type-check
+
+      - name: Frontend build
+        run: cd web && npm run build
 
       # Rust 代码格式化检查
       - name: Rust fmt
@@ -55,8 +58,16 @@ jobs:
 
       # Rust 语法检查
       - name: Rust clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Rust 单元测试
+      # Rust 单元/集成测试（不含 #[ignore] 的 Nacos 实机用例）
       - name: Rust test
-        run: cargo test
+        run: cargo test --workspace
+
+      # 架构边界（@tauri-apps 仅 api 层 / core 无 tauri / 纯 Rust TLS）
+      - name: Architecture boundaries
+        run: bash scripts/check-boundaries.sh
+
+      # 文档同步（README/CHANGELOG/guides/MCP instructions）
+      - name: Docs sync
+        run: bash scripts/check-docs.sh

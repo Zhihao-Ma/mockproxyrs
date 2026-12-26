@@ -1,0 +1,35 @@
+server:
+  port: ${SERVER_PORT:18080}
+
+spring:
+  application:
+    name: b-service
+  cloud:
+    nacos:
+      discovery:
+        server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
+        namespace: ${NACOS_NAMESPACE:dev-real}
+        group: ${NACOS_GROUP:DEFAULT_GROUP}
+        username: ${NACOS_USERNAME:nacos}
+        password: ${NACOS_PASSWORD:}
+        # Containers register their bridge IP by default. The NAS LAN IP is
+        # reachable from the Mac running mockproxy; override for other hosts.
+        ip: ${NACOS_REGISTER_IP:}
+        metadata:
+          demo: b-service
+          source: real-b
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  file:
+    name: ${LOG_FILE:/app/logs/b-service.log}
+  level:
+    com.alibaba.cloud.nacos: INFO

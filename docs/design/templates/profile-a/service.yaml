@@ -1,0 +1,155 @@
+# Profile A 合成模板（AC-15）：JSON + RSA/SHA-256 签名验签 + AES-128-CBC 加解密。
+# 配套 vectors.json / keys/；密钥材料不入 YAML，导入后通过 upsert_key_ref 上传（见 ../README.md）。
+schemaVersion: 1
+kind: mockproxyrs.config
+profiles:
+  - key: bank-a
+    name: 银行 A（合成模板）
+    description: JSON + RSA/SHA-256 + AES-128-CBC（AC-15 验收模板）
+    defaultCharset: utf-8
+    callbacks: []
+    keyRefs:
+      - name: rsa-signing-private
+        keyType: pem_private_key
+        algorithmHint: RSA_PKCS1_SHA256
+      - name: rsa-signing-public
+        keyType: pem_public_key
+        algorithmHint: RSA_PKCS1_SHA256
+      - name: aes-128-key
+        keyType: symmetric_key
+        algorithmHint: AES-128-CBC
+services:
+  - key: bank-a-service
+    name: 银行 A 合成挡板
+    listenAddr: 127.0.0.1:18181
+    profileKey: bank-a
+    upstream:
+      type: none
+    tlsVerify: true
+    connectTimeoutMs: 5000
+    readTimeoutMs: 30000
+    redaction:
+      headers: []
+      bodyJsonPaths: []
+      bodyRegexes: []
+      rawMode: null
+    scenarios:
+      - name: default
+        isActive: true
+        rules:
+          - id: bank-a-pay-rule
+            name: 支付报文验签/解密并加密签名响应
+            match:
+              type: path
+              pattern: /api/profile-a/pay
+              method: POST
+              conditions: {}
+            priority: 10
+            enabled: true
+            mode: mock
+            delayMs: 0
+            fault: null
+            response:
+              kind: script
+              status: 200
+              headers: []
+              contentType: application/json;charset=UTF-8
+              charset: utf-8
+              bodyEncoding: text
+              body: |
+                // Profile A（合成验收模板）：JSON + RSA/SHA-256 签名/验签 + AES-128-CBC 加解密。
+                // 规则脚本为 JS 函数体；所有密钥通过同一 Profile 的 KeyRef 名称引用，脚本中不出现密钥材料。
+                function jsonResponse(status, obj) {
+                  return {
+                    status: status,
+                    headers: { "content-type": "application/json;charset=UTF-8" },
+                    body: JSON.stringify(obj)
+                  };
+                }
+
+                var timestamp = request.headers["x-timestamp"] || "";
+                var signature = request.headers["x-signature"] || "";
+                var bodyBase64 = request.bodyBase64 || "";
+                var canonical = request.method + "\n" + request.path + "\n" + timestamp + "\n" + bodyBase64;
+
+                var verified = crypto.verify({
+                  keyRef: "rsa-signing-public",
+                  algorithm: "RSA_PKCS1_SHA256",
+                  data: canonical,
+                  dataEncoding: "utf8",
+                  signature: signature,
+                  signatureEncoding: "base64"
+                });
+                if (!verified) {
+                  return jsonResponse(401, { code: "A401", message: "invalid signature" });
+                }
+
+                var req;
+                try {
+                  var bodyText = crypto.base64Decode({ text: bodyBase64, outputEncoding: "utf8" });
+                  req = JSON.parse(bodyText);
+                } catch (e) {
+                  return jsonResponse(400, { code: "A400", message: "invalid request body" });
+                }
+
+                var plain;
+                try {
+                  plain = crypto.decrypt({
+                    keyRef: "aes-128-key",
+                    algorithm: "AES-128-CBC",
+                    data: req.payloadCipher,
+                    dataEncoding: "base64",
+                    iv: req.iv,
+                    ivEncoding: "base64",
+                    outputEncoding: "utf8"
+                  });
+                } catch (e) {
+                  return jsonResponse(400, { code: "A400", message: "decrypt failed" });
+                }
+
+                var message = "";
+                try {
+                  message = JSON.parse(plain).message || "";
+                } catch (e) {
+                  return jsonResponse(400, { code: "A400", message: "invalid payload" });
+                }
+
+                var payload = { code: "0000", echo: message };
+                var respIvHex = crypto.digest({
+                  algorithm: "SHA-256",
+                  data: "response:" + timestamp,
+                  dataEncoding: "utf8",
+                  outputEncoding: "hex"
+                }).slice(0, 32);
+                var respIvB64 = crypto.base64Encode({ data: respIvHex, dataEncoding: "hex" });
+                var dataCipher = crypto.encrypt({
+                  keyRef: "aes-128-key",
+                  algorithm: "AES-128-CBC",
+                  data: JSON.stringify(payload),
+                  dataEncoding: "utf8",
+                  iv: respIvHex,
+                  ivEncoding: "hex",
+                  outputEncoding: "base64"
+                });
+                var signInput = respIvB64 + "." + dataCipher;
+                var respSignature = crypto.sign({
+                  keyRef: "rsa-signing-private",
+                  algorithm: "RSA_PKCS1_SHA256",
+                  data: signInput,
+                  dataEncoding: "utf8",
+                  outputEncoding: "base64"
+                });
+
+                return {
+                  status: 200,
+                  headers: { "content-type": "application/json;charset=UTF-8" },
+                  body: JSON.stringify({
+                    code: "0000",
+                    dataCipher: dataCipher,
+                    iv: respIvB64,
+                    signature: respSignature
+                  })
+                };
+            responseVariants: []
+            selectedVariantId: null
+            source: manual

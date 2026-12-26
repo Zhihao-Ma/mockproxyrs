@@ -17,10 +17,10 @@
 /**
  * 路由配置
  *
- * 定义应用的路由结构：
- * - `/` - 首页，服务列表
- * - `/proxy` - 服务配置页，管理 Mock 规则
- * - `/network` - 网络监控页，实时查看请求
+ * - `/` 重定向到 `/network`
+ * - `/proxy` 服务配置与规则编辑
+ * - `/network` 网络监控（事件查询 + 实时通道）
+ * - `/settings` 设置（通用限制/脱敏/MCP/Nacos/Profile/导入导出）
  */
 
 import { createRouter, createWebHistory } from "vue-router";
@@ -41,6 +41,11 @@ const routes: RouteRecordRaw[] = [
     path: "/network",
     name: "Network",
     component: () => import("@/views/network/index.vue"),
+  },
+  {
+    path: "/settings",
+    name: "Settings",
+    component: () => import("@/views/settings/index.vue"),
   },
 ];
 

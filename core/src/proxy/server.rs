@@ -1,771 +1,1122 @@
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+// Copyright 2024 mazao
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use flate2::read::GzDecoder;
-use http_body_util::combinators::BoxBody;
+//! 代理运行时：请求链路、故障注入、模式分支与事件采集
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use bytes::BytesMut;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{HeaderMap, HeaderName};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response};
+use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
-use log::{error, info};
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
+use uuid::Uuid;
 
-use crate::domain::{MockRule, MockService, ResponseEvent, ResponseKind};
-use crate::error::{MockproxyrsError, Result};
-use crate::event::EventEmitter;
-use crate::mock::{RequestContext, ScriptEngine, ScriptMockResponse, execute_script};
-use crate::proxy::{CompiledRule, RuleMatcher, UpstreamClient};
-use regex::Regex;
+use crate::domain::{
+    Charset, FaultConfig, HeaderEntry, LimitsSettings, MockResponseSpec, MockRule, MockService,
+    RequestEvent, ResponseKind, RuleMode, ScenarioOverrideSettings, UpstreamConfig, now_ms,
+};
+use crate::error::MockproxyrsError;
+use crate::event::{EventDraft, EventSink};
+use crate::mock::crypto::KeyResolver;
+use crate::mock::{RequestContext, ScriptEngine, ScriptHostContext, parse_query_multi};
+use crate::proxy::client::{
+    UpstreamClient, UpstreamError, UpstreamRequest, strip_hop_by_hop_headers,
+};
+use crate::proxy::matcher::{MatchResult, RuleSnapshot};
+use crate::proxy::response::{
+    BuiltResponse, build_error_response, build_from_parts, build_from_spec, built_to_http,
+    content_type_of_headers, fault_to_spec,
+};
+use private::collect_sensitive_values;
 
-type HttpBody = BoxBody<Bytes, hyper::Error>;
+pub struct ProxyError(pub String);
 
-/// 代理服务器
+impl std::fmt::Debug for ProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ProxyError({})", self.0)
+    }
+}
+
+impl std::fmt::Display for ProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProxyError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NacosResolvedTarget {
+    pub base_url: String,
+    pub address: String,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolveUpstreamError {
+    NoInstance,
+    Unavailable(String),
+}
+
+#[async_trait]
+pub trait NacosUpstreamResolver: Send + Sync {
+    async fn resolve_nacos(
+        &self,
+        connection_id: &str,
+        service_name: &str,
+        namespace: Option<&str>,
+        group: Option<&str>,
+        healthy_only: bool,
+        exclude_addr: Option<&str>,
+    ) -> std::result::Result<NacosResolvedTarget, ResolveUpstreamError>;
+}
+
+#[derive(Clone, Default)]
+pub struct ProxyDeps {
+    pub event_sink: Option<Arc<dyn EventSink>>,
+    pub key_resolver: Option<Arc<dyn KeyResolver>>,
+    pub nacos_resolver: Option<Arc<dyn NacosUpstreamResolver>>,
+}
+
+impl std::fmt::Debug for ProxyDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyDeps")
+            .field("has_event_sink", &self.event_sink.is_some())
+            .field("has_key_resolver", &self.key_resolver.is_some())
+            .field("has_nacos_resolver", &self.nacos_resolver.is_some())
+            .finish()
+    }
+}
+
+/// 运行时配置快照（服务字段热更新时整体替换）
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub service: MockService,
+    pub limits: LimitsSettings,
+    pub profile_default_charset: Option<Charset>,
+    pub scenario_override: ScenarioOverrideSettings,
+    /// 本进程对外 advertise 地址（Nacos 自排除用 ip:port）
+    pub advertise_addr: Option<String>,
+    pub script_timeout_ms: u64,
+}
+
+/// Mock 响应构建结果（mock 与 mock_and_record 共用）
+enum MockBuildOutcome {
+    Built {
+        built: BuiltResponse,
+        source: &'static str,
+    },
+    Error {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+/// 上游转发尝试结果（forward / record / mock_and_record 共用）
+enum ForwardAttempt {
+    Upstream {
+        built: BuiltResponse,
+        raw: Bytes,
+        content_type: Option<String>,
+    },
+    Error {
+        status: u16,
+        code: &'static str,
+        message: String,
+    },
+}
+
+/// 代理运行时（绑定后可调用 serve）
 pub struct ProxyServer {
-    /// 服务配置
-    pub config: MockService,
-    /// 规则列表
-    pub rules: Arc<RwLock<HashMap<String, MockRule>>>,
-    /// 规则匹配器
-    pub matcher: Arc<RwLock<RuleMatcher>>,
-    /// 事件发射器
-    event_emitter: Arc<dyn EventEmitter>,
-    /// 上游客户端
-    client: UpstreamClient,
-    /// JS 脚本引擎
-    script_engine: Arc<ScriptEngine>,
-    /// 关闭信号发送器
-    pub shutdown_tx: watch::Sender<bool>,
+    runtime: Arc<ArcSwap<RuntimeConfig>>,
+    snapshot: Arc<ArcSwap<RuleSnapshot>>,
+    upstream: Arc<UpstreamClient>,
+    scripts: Arc<ScriptEngine>,
+    deps: ProxyDeps,
+    bound_addr: OnceLock<SocketAddr>,
 }
 
 impl ProxyServer {
-    /// 创建新的代理服务器
     pub fn new(
-        config: MockService,
-        rules: Arc<RwLock<HashMap<String, MockRule>>>,
-        event_emitter: Arc<dyn EventEmitter>,
-        matcher: Arc<RwLock<RuleMatcher>>,
-        script_engine: Arc<ScriptEngine>,
-        shutdown_tx: watch::Sender<bool>,
-    ) -> Self {
-        Self {
-            config,
-            rules,
-            event_emitter,
-            matcher,
-            client: UpstreamClient::new(),
-            script_engine,
-            shutdown_tx,
-        }
+        runtime: RuntimeConfig,
+        snapshot: RuleSnapshot,
+        scripts: Arc<ScriptEngine>,
+        deps: ProxyDeps,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            runtime: Arc::new(ArcSwap::from_pointee(runtime)),
+            snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
+            upstream: Arc::new(UpstreamClient::new()),
+            scripts,
+            deps,
+            bound_addr: OnceLock::new(),
+        })
     }
 
-    /// 启动服务器
-    ///
-    /// # Arguments
-    /// * `shutdown_rx` - 关闭信号接收器
-    ///
-    /// # Returns
-    /// 成功返回 Ok(())，失败返回错误
-    pub async fn start(&self, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
-        let addr: SocketAddr = self.config.listen_addr.parse().map_err(|e| {
-            MockproxyrsError::InvalidAddress(format!("{}: {}", self.config.listen_addr, e))
-        })?;
+    pub fn runtime_config(&self) -> Arc<RuntimeConfig> {
+        self.runtime.load_full()
+    }
 
-        info!("Starting proxy server on {}", addr);
+    pub fn snapshot(&self) -> Arc<RuleSnapshot> {
+        self.snapshot.load_full()
+    }
 
-        let listener = TcpListener::bind(addr)
-            .await
-            .map_err(MockproxyrsError::Io)?;
+    pub fn bound_addr(&self) -> Option<SocketAddr> {
+        self.bound_addr.get().copied()
+    }
 
-        info!("Proxy server listening on {}", addr);
+    pub fn update_runtime(&self, runtime: RuntimeConfig) {
+        self.runtime.store(Arc::new(runtime));
+    }
 
-        // 主循环
+    /// CAS 交换快照：仅接受更高 revision
+    pub fn update_snapshot(&self, snapshot: RuleSnapshot) -> bool {
+        let current = self.snapshot.load();
+        if snapshot.revision <= current.revision {
+            return false;
+        }
+        drop(current);
+        self.snapshot.store(Arc::new(snapshot));
+        true
+    }
+
+    /// 接受新连接直到 shutdown 信号
+    pub async fn serve(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        if let Ok(addr) = listener.local_addr() {
+            let _ = self.bound_addr.set(addr);
+        }
         loop {
             tokio::select! {
-                // 接受新连接
-                accept_result = listener.accept() => {
-                    match accept_result {
+                accepted = listener.accept() => {
+                    match accepted {
                         Ok((stream, _)) => {
-                            let io = TokioIo::new(stream);
-                            let config = self.config.clone();
-                            let rules = self.rules.clone();
-                            let matcher = self.matcher.clone();
-                            let emitter = self.event_emitter.clone();
-                            let client = self.client.clone();
-                            let script_engine = self.script_engine.clone();
-
-                            let mut shutdown_rx_for_conn = shutdown_rx.clone();
+                            let this = self.clone();
+                            let mut conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
+                                let io = TokioIo::new(stream);
                                 let service = service_fn(move |req| {
-                                    let config = config.clone();
-                                    let rules = rules.clone();
-                                    let matcher = matcher.clone();
-                                    let emitter = emitter.clone();
-                                    let client = client.clone();
-                                    let script_engine = script_engine.clone();
-                                    async move {
-                                        handle_request(req, config, rules, matcher, emitter, client, script_engine).await
-                                    }
+                                    let this = this.clone();
+                                    async move { this.handle_request(req).await }
                                 });
-
-                                tokio::select!{
-                                    result = http1::Builder::new()
-                                        .serve_connection(io, service)
-                                            => {
-                                        if let Err(err) = result {
-                                            error!("Error serving connection: {:?}", err);
+                                let conn = http1::Builder::new().serve_connection(io, service);
+                                tokio::pin!(conn);
+                                tokio::select! {
+                                    res = conn.as_mut() => {
+                                        if let Err(e) = res {
+                                            log::debug!("proxy connection ended: {}", e);
                                         }
                                     }
-                                    _ = shutdown_rx_for_conn.changed() => {
-                                        info!("Connection received shutdown signal, finishing current request and closing...");
+                                    _ = conn_shutdown.changed() => {
+                                        conn.as_mut().graceful_shutdown();
+                                        let _ = tokio::time::timeout(Duration::from_secs(1), conn).await;
                                     }
                                 }
                             });
                         }
                         Err(e) => {
-                            error!("Error accepting connection: {}", e);
+                            log::warn!("proxy accept failed: {}", e);
                         }
                     }
                 }
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+    }
 
-                // 接收关闭信号
-                _ = shutdown_rx.changed() => {
-                    info!("Shutdown signal received, stopping server {}", self.config.id);
+    async fn handle_request(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+    ) -> Result<Response<Full<Bytes>>, ProxyError> {
+        let started = Instant::now();
+        let runtime = self.runtime.load_full();
+        let snapshot = self.snapshot.load_full();
+        let request_id = Uuid::new_v4().to_string();
+        let (parts, mut incoming) = req.into_parts();
+        let method = parts.method.clone();
+        let method_str = method.as_str().to_string();
+        let url = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let _path = parts.uri.path().to_string();
+        let _query = parts.uri.query().unwrap_or("").to_string();
+        let header_map = parts.headers.clone();
+        let header_entries: Vec<HeaderEntry> = header_map
+            .iter()
+            .map(|(name, value)| {
+                HeaderEntry::new(
+                    name.as_str(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let headers_multi = headers_multi_map(&header_map);
+        let headers_compat: BTreeMap<String, String> = headers_multi
+            .iter()
+            .map(|(k, v)| (k.clone(), v.join(", ")))
+            .collect();
+        let request_ct = header_map
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let request_charset = request_ct
+            .as_deref()
+            .and_then(|ct| MockResponseSpec::content_type_charset(ct).ok().flatten());
+
+        // 读取请求体（有上限）
+        let max_request = runtime.limits.max_request_bytes;
+        let mut buf = BytesMut::new();
+        let mut too_large = false;
+        let mut body_read_error: Option<String> = None;
+        loop {
+            match incoming.frame().await {
+                None => break,
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if buf.len() + data.len() > max_request {
+                            too_large = true;
+                            break;
+                        }
+                        buf.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(e)) => {
+                    body_read_error = Some(e.to_string());
                     break;
                 }
             }
         }
-
-        Ok(())
-    }
-
-    /// 事件发射器注册、注销
-    pub fn set_event_emitter(&mut self, event_emitter: Arc<dyn EventEmitter>) {
-        self.event_emitter = event_emitter;
-    }
-}
-
-/// 对外暴露的命令实现
-impl ProxyServer {
-    pub async fn add_rule(&self, rule: MockRule) {
-        let mut rules = self.rules.write().await;
-        let mut matcher = self.matcher.write().await;
-        if rule.is_regex {
-            if let Ok(regex) = Regex::new(&rule.url_pattern) {
-                matcher.regex_rules.insert(
-                    (rule.url_pattern.clone(), rule.method.to_string()),
-                    CompiledRule {
-                        rule_id: rule.id.clone(),
-                        regex: Some(regex),
-                    },
-                );
-            }
-        } else {
-            matcher.exact_match_map.insert(
-                (rule.url_pattern.clone(), rule.method.to_string()),
-                rule.id.clone(),
-            );
-        }
-        rules.insert(rule.id.clone(), rule);
-    }
-
-    pub async fn update_rule(&self, rule: MockRule) {
-        let mut rules = self.rules.write().await;
-        if let Some(existing) = rules.get_mut(&rule.id) {
-            let url_pattern_old = existing.url_pattern.clone();
-            let is_regex_old = existing.is_regex;
-            if !url_pattern_old.eq(&rule.url_pattern) || is_regex_old != rule.is_regex {
-                let mut matcher = self.matcher.write().await;
-                if matcher
-                    .exact_match_map
-                    .contains_key(&(url_pattern_old.clone(), rule.method.to_string()))
-                {
-                    matcher
-                        .exact_match_map
-                        .remove(&(url_pattern_old.clone(), rule.method.to_string()));
-                }
-                if is_regex_old {
-                    matcher
-                        .regex_rules
-                        .remove(&(url_pattern_old, rule.method.to_string()));
-                }
-            }
-        }
-        let mut matcher = self.matcher.write().await;
-        if rule.is_regex {
-            if let Ok(regex) = Regex::new(&rule.url_pattern) {
-                matcher.regex_rules.insert(
-                    (rule.url_pattern.clone(), rule.method.to_string()),
-                    CompiledRule {
-                        rule_id: rule.id.clone(),
-                        regex: Some(regex),
-                    },
-                );
-            }
-        } else {
-            matcher.exact_match_map.insert(
-                (rule.url_pattern.clone(), rule.method.to_string()),
-                rule.id.clone(),
-            );
-        }
-
-        rules.insert(rule.id.clone(), rule);
-    }
-
-    pub async fn delete_rule(&self, rule_id: &str) {
-        let mut rules = self.rules.write().await;
-        if let Some(rule) = rules.remove(rule_id) {
-            let mut matcher = self.matcher.write().await;
-            if rule.is_regex {
-                matcher
-                    .regex_rules
-                    .remove(&(rule.url_pattern, rule.method.to_string()));
-            } else {
-                matcher
-                    .exact_match_map
-                    .remove(&(rule.url_pattern, rule.method.to_string()));
-            }
-        }
-    }
-
-    pub async fn delete_all_rules(&self) {
-        let mut rules = self.rules.write().await;
-        rules.clear();
-        let mut matcher = self.matcher.write().await;
-        matcher.exact_match_map.clear();
-        matcher.regex_rules.clear();
-    }
-}
-
-/// 处理单个请求
-async fn handle_request(
-    req: Request<hyper::body::Incoming>,
-    config: MockService,
-    rules: Arc<RwLock<HashMap<String, MockRule>>>,
-    matcher: Arc<RwLock<RuleMatcher>>,
-    event_emitter: Arc<dyn EventEmitter>,
-    client: UpstreamClient,
-    script_engine: Arc<ScriptEngine>,
-) -> std::result::Result<Response<HttpBody>, hyper::Error> {
-    let url = req.uri().to_string();
-    let method = req.method().clone().to_string();
-    // 提前采集请求头（后续 req 可能被 into_parts 消费）
-    let request_headers = headers_to_map(req.headers());
-
-    // 读取请求体（playload）一次，后续脚本与转发分支复用原始内容
-    let (parts, body) = req.into_parts();
-    let body_bytes = body.collect().await?.to_bytes();
-    let request_body = String::from_utf8_lossy(&body_bytes).into_owned();
-
-    // 读取规则
-    let rules_guard = rules.read().await;
-
-    // 构建匹配器并匹配规则
-    let matcher_guard = matcher.read().await;
-    let matched_rule = matcher_guard.match_rule(method.as_str(), &url, &rules_guard);
-
-    let is_mock = matched_rule.is_some_and(|r| r.enabled);
-    let forward_and_record = matched_rule.is_some_and(|r| r.forward_and_record);
-    let matched_rule_id = matched_rule.map(|r| r.id.clone());
-    // 激活的响应（类型 + 内容）：选中变体时以变体为准，否则为规则默认响应
-    let (active_kind, active_content) = matched_rule
-        .map(MockRule::effective_response)
-        .unwrap_or((ResponseKind::Static, String::new()));
-    let use_script = is_mock && active_kind == ResponseKind::Script;
-    let delay_ms = matched_rule.and_then(|r| r.delay_ms).unwrap_or(0);
-    let url_pattern = matched_rule.map(|r| r.url_pattern.clone());
-    let is_regex = matched_rule.is_some_and(|r| r.is_regex);
-    drop(matcher_guard);
-    drop(rules_guard);
-
-    info!(
-        "Request: {} {}, mock: {}, forward_and_record: {}",
-        url, config.name, is_mock, forward_and_record
-    );
-
-    let mut mock_body_for_event = if is_mock {
-        Some(active_content.clone())
-    } else {
-        None
-    };
-
-    // 决定处理方式
-    let (response, response_body) = if use_script {
-        let request_context = RequestContext::new(
-            method.clone(),
+        let body_bytes = buf.freeze();
+        let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
+        let query_values = parse_query_multi(&url);
+        let _query_first: BTreeMap<String, String> = query_values
+            .iter()
+            .map(|(k, v)| (k.clone(), v.first().cloned().unwrap_or_default()))
+            .collect();
+        let ctx = RequestContext::from_parts(
+            request_id.clone(),
+            method_str.clone(),
             url.clone(),
-            headers_to_map(&parts.headers),
-            request_body.clone(),
+            headers_compat,
+            body_bytes.clone(),
+            body_text,
+            request_charset,
+            runtime.service.profile_id.clone(),
+        );
+        let mut base_event = RequestEvent::new(
+            runtime.service.id.clone(),
+            runtime.service.name.clone(),
+            method_str.clone(),
+            url.clone(),
+        );
+        base_event.id = request_id.clone();
+        base_event.request_id = request_id.clone();
+        base_event.profile_id = runtime.service.profile_id.clone();
+        base_event.request_headers = header_entries.clone();
+        base_event.created_at_ms = now_ms();
+
+        let meta = RequestMeta {
+            request_id: request_id.clone(),
+            method: method_str.clone(),
+            url: url.clone(),
+            request_ct: request_ct.clone(),
+        };
+        let mut ex = Exchange {
+            runtime: runtime.clone(),
+            meta,
+            base_event,
+            body: body_bytes.clone(),
+            header_map: header_map.clone(),
+            method: method.clone(),
+            ctx: ctx.clone(),
+            started,
+            request_headers: header_entries,
+        };
+
+        if too_large {
+            let mut event = ex.base_event.clone();
+            event.unmatched_reason = Some("PATH_NOT_MATCHED".into());
+            return Ok(self.finish_error(
+                &ex,
+                event,
+                413,
+                "BODY_TOO_LARGE",
+                &format!("request body exceeds {} bytes", max_request),
+            ));
+        }
+        if let Some(err) = body_read_error {
+            let event = ex.base_event.clone();
+            return Ok(self.finish_error(
+                &ex,
+                event,
+                400,
+                "INVALID_REQUEST",
+                &format!("failed to read request body: {}", err),
+            ));
+        }
+
+        let override_header_value = if runtime.scenario_override.enabled {
+            headers_multi
+                .get(&runtime.scenario_override.header_name.to_ascii_lowercase())
+                .and_then(|v| v.first())
+                .cloned()
+        } else {
+            None
+        };
+        let match_result = snapshot.match_request(
+            &method_str,
+            &url,
+            &headers_multi,
+            &ctx.query_values,
+            override_header_value.as_deref(),
         );
 
-        match execute_script((*script_engine).clone(), request_context, active_content).await {
-            Ok(script_response) => {
-                mock_body_for_event = Some(script_response.body.clone());
-                let response = build_script_response(script_response);
+        if let MatchResult::ScenarioNotFound { name } = &match_result {
+            let event = ex.base_event.clone();
+            return Ok(self.finish_error(
+                &ex,
+                event,
+                400,
+                "SCENARIO_NOT_FOUND",
+                &format!("scenario requested by header not found: {}", name),
+            ));
+        }
 
-                if forward_and_record {
-                    info!(
-                        "Script rule has forward_and_record set; body recorded from script output"
-                    );
-                    (response, String::new())
-                } else {
-                    (response, String::new())
+        let (matched_rule, scenario_id, scenario_name, match_reason, unmatched_reason) =
+            match &match_result {
+                MatchResult::Matched {
+                    rule,
+                    match_reason,
+                    scenario_id,
+                    scenario_name,
+                    ..
+                } => (
+                    Some(rule.clone()),
+                    Some(scenario_id.clone()),
+                    Some(scenario_name.clone()),
+                    Some(*match_reason),
+                    None,
+                ),
+                MatchResult::Unmatched {
+                    reason,
+                    scenario_id,
+                    scenario_name,
+                } => (
+                    None,
+                    Some(scenario_id.clone()),
+                    Some(scenario_name.clone()),
+                    None,
+                    Some(*reason),
+                ),
+                MatchResult::ScenarioNotFound { .. } => unreachable!(),
+            };
+
+        ex.base_event.scenario_id = scenario_id;
+        ex.base_event.scenario_name = scenario_name;
+        ex.base_event.match_reason = match_reason.map(|r| r.to_string());
+        ex.base_event.unmatched_reason = unmatched_reason.map(|r| r.as_str().to_string());
+        if let Some(rule) = &matched_rule {
+            ex.base_event.matched_rule_id = Some(rule.id.clone());
+            ex.base_event.matched_rule_name = rule.name.clone();
+            ex.base_event.matched_variant_id = rule.effective_variant_id().map(str::to_string);
+            ex.base_event.mode = Some(rule.mode);
+            ex.base_event.is_mock = matches!(rule.mode, RuleMode::Mock | RuleMode::MockAndRecord);
+            ex.base_event.is_recording =
+                matches!(rule.mode, RuleMode::Record | RuleMode::MockAndRecord);
+        }
+
+        let Some(rule) = matched_rule else {
+            // 未命中：有上游则自动转发，否则 404
+            if matches!(runtime.service.upstream, UpstreamConfig::None) {
+                let event = ex.base_event.clone();
+                return Ok(self.finish_error(
+                    &ex,
+                    event,
+                    404,
+                    "NO_ROUTE",
+                    "no rule matched and no upstream is configured",
+                ));
+            }
+            let mut event = ex.base_event.clone();
+            event.mode = Some(RuleMode::Forward);
+            event.unmatched_reason = ex.base_event.unmatched_reason.clone();
+            return Ok(self.handle_forward(&ex, event, false).await);
+        };
+
+        if let Some(delay_ms) = rule.delay_ms.filter(|d| *d > 0) {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        if let Some(fault) = &rule.fault {
+            return self.handle_fault(&ex, &rule, fault).await;
+        }
+        match rule.mode {
+            RuleMode::Mock => Ok(self.handle_mock(&ex, &rule).await),
+            RuleMode::Forward => {
+                let event = ex.base_event.clone();
+                Ok(self.handle_forward(&ex, event, false).await)
+            }
+            RuleMode::Record => {
+                let event = ex.base_event.clone();
+                Ok(self.handle_forward(&ex, event, true).await)
+            }
+            RuleMode::MockAndRecord => Ok(self.handle_mock_and_record(&ex, &rule).await),
+        }
+    }
+
+    async fn build_mock_outcome(&self, ex: &Exchange, rule: &MockRule) -> MockBuildOutcome {
+        let spec = rule.effective_response().clone();
+        let profile_default = ex.runtime.profile_default_charset;
+        let is_head = ex.meta.method.eq_ignore_ascii_case("HEAD");
+        if spec.kind == ResponseKind::Script {
+            let default_charset = match spec.effective_charset(profile_default) {
+                Ok(c) => c,
+                Err(e) => {
+                    return MockBuildOutcome::Error {
+                        status: 500,
+                        code: "INVALID_RESPONSE".into(),
+                        message: e,
+                    };
+                }
+            };
+            let host = ScriptHostContext {
+                default_response: spec.clone(),
+                default_charset,
+                profile_id: ex.runtime.service.profile_id.clone(),
+                key_resolver: self.deps.key_resolver.clone(),
+                sensitive_values: collect_sensitive_values(
+                    &ex.request_headers,
+                    &ex.runtime.service,
+                ),
+                timeout_ms: ex.runtime.script_timeout_ms,
+            };
+            match self
+                .scripts
+                .execute(ex.ctx.clone(), spec.body.clone(), host)
+                .await
+            {
+                Ok(script_resp) => {
+                    let body = script_resp.body;
+                    match build_from_parts(
+                        script_resp.status,
+                        &script_resp.headers,
+                        script_resp.content_type.as_deref(),
+                        script_resp.charset,
+                        body,
+                        profile_default,
+                        is_head,
+                    ) {
+                        Ok(built) => MockBuildOutcome::Built {
+                            built,
+                            source: "script",
+                        },
+                        Err(e) => MockBuildOutcome::Error {
+                            status: 500,
+                            code: e.code.to_string(),
+                            message: e.message,
+                        },
+                    }
+                }
+                Err(err) => {
+                    let (status, code, message) = map_script_error(&err);
+                    MockBuildOutcome::Error {
+                        status,
+                        code: code.to_string(),
+                        message,
+                    }
                 }
             }
-            Err(e) => {
-                error!("Script execution failed: {}", e);
-                (build_error_response(&e.to_string()), e.to_string())
+        } else {
+            match build_from_spec(&spec, profile_default, is_head) {
+                Ok(built) => MockBuildOutcome::Built {
+                    built,
+                    source: "static",
+                },
+                Err(e) => MockBuildOutcome::Error {
+                    status: 500,
+                    code: e.code.to_string(),
+                    message: e.message,
+                },
             }
         }
-    } else if !is_mock || forward_and_record {
-        // 转发请求（用已读取的 body 重建请求）
-        let forward_req = Request::from_parts(parts.clone(), Full::new(body_bytes.clone()));
-        match client.forward(forward_req, &config.target_url).await {
+    }
+
+    async fn handle_mock(&self, ex: &Exchange, rule: &MockRule) -> Response<Full<Bytes>> {
+        let event = ex.base_event.clone();
+        match self.build_mock_outcome(ex, rule).await {
+            MockBuildOutcome::Built { built, source } => {
+                self.finish_built(ex, event, built, source)
+            }
+            MockBuildOutcome::Error {
+                status,
+                code,
+                message,
+            } => self.finish_error(ex, event, status, &code, &message),
+        }
+    }
+
+    /// mock_and_record：客户端仍收到规则 Mock 响应；同时同步转发真实上游，
+    /// 并把真实上游结果写入事件（response_* 为已记录的真实响应，供查看/转规则）。
+    /// Mock 构建失败或上游失败都不影响返回：前者返回与 mock 模式一致的错误响应，
+    /// 后者客户端仍收到 Mock 响应，事件记录上游错误。
+    async fn handle_mock_and_record(
+        &self,
+        ex: &Exchange,
+        rule: &MockRule,
+    ) -> Response<Full<Bytes>> {
+        let mock_outcome = self.build_mock_outcome(ex, rule).await;
+        let client_status = match &mock_outcome {
+            MockBuildOutcome::Built { built, .. } => built.status,
+            MockBuildOutcome::Error { status, .. } => *status,
+        };
+        let mut event = ex.base_event.clone();
+        let forward_outcome = self.execute_forward(ex, &mut event).await;
+        match forward_outcome {
+            ForwardAttempt::Upstream {
+                raw, content_type, ..
+            } => {
+                let address = event.upstream_address.clone();
+                self.capture_event(ex, event, raw, content_type);
+                self.log_request(ex, client_status, address.as_deref());
+            }
+            ForwardAttempt::Error {
+                status,
+                code,
+                message,
+            } => {
+                let (raw, content_type) =
+                    self.set_event_error(ex, &mut event, status, code, &message);
+                self.capture_event(ex, event, raw, content_type);
+                self.log_request(ex, client_status, None);
+            }
+        }
+        match mock_outcome {
+            MockBuildOutcome::Built { built, .. } => built_to_http(&built),
+            MockBuildOutcome::Error {
+                status,
+                code,
+                message,
+            } => self.error_http_response(ex, status, &code, &message),
+        }
+    }
+
+    async fn handle_fault(
+        &self,
+        ex: &Exchange,
+        rule: &MockRule,
+        fault: &FaultConfig,
+    ) -> Result<Response<Full<Bytes>>, ProxyError> {
+        let mut event = ex.base_event.clone();
+        event.fault_type = Some(fault.kind_str().to_string());
+        let _ = rule;
+        match fault {
+            FaultConfig::Timeout { delay_ms } => {
+                if *delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                }
+                event.error_code = Some("FAULT_TIMEOUT".into());
+                event.error_message = Some(format!("injected timeout after {}ms", delay_ms));
+                event.response_source = Some("fault".into());
+                self.capture_event(ex, event, Bytes::new(), None);
+                // 不写 HTTP 响应直接断开连接
+                Err(ProxyError("injected timeout".into()))
+            }
+            FaultConfig::ConnectionReset { delay_ms } => {
+                if *delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                }
+                event.error_code = Some("FAULT_CONNECTION_RESET".into());
+                event.error_message =
+                    Some(format!("injected connection reset after {}ms", delay_ms));
+                event.response_source = Some("fault".into());
+                self.capture_event(ex, event, Bytes::new(), None);
+                Err(ProxyError("injected connection reset".into()))
+            }
+            _ => {
+                let spec = fault_to_spec(fault).expect("fault has response spec");
+                let is_head = ex.meta.method.eq_ignore_ascii_case("HEAD");
+                match build_from_spec(&spec, ex.runtime.profile_default_charset, is_head) {
+                    Ok(built) => {
+                        let mut event = event;
+                        event.response_status = Some(built.status);
+                        event.response_headers = built.headers.clone();
+                        event.response_source = Some("fault".into());
+                        let raw = if is_head {
+                            Bytes::new()
+                        } else {
+                            built.body.clone()
+                        };
+                        self.capture_event(
+                            ex,
+                            event,
+                            raw,
+                            Some(built.effective_content_type.clone()),
+                        );
+                        Ok(built_to_http(&built))
+                    }
+                    Err(e) => Ok(self.finish_error(ex, event, 500, e.code, &e.message)),
+                }
+            }
+        }
+    }
+
+    async fn handle_forward(
+        &self,
+        ex: &Exchange,
+        event: RequestEvent,
+        record: bool,
+    ) -> Response<Full<Bytes>> {
+        let mut event = event;
+        if record {
+            event.is_recording = true;
+        }
+        match self.execute_forward(ex, &mut event).await {
+            ForwardAttempt::Upstream {
+                built,
+                raw,
+                content_type,
+            } => {
+                let address = event.upstream_address.clone();
+                self.capture_event(ex, event, raw, content_type);
+                self.log_request(ex, built.status, address.as_deref());
+                built_to_http(&built)
+            }
+            ForwardAttempt::Error {
+                status,
+                code,
+                message,
+            } => self.finish_error(ex, event, status, code, &message),
+        }
+    }
+
+    /// 解析上游并转发（供 forward / record / mock_and_record 复用）。
+    /// 成功时写入 event.upstream_* 与 response_*（真实上游响应）；
+    /// 失败时写入 upstream_* 错误摘要并返回 ForwardAttempt::Error，由调用方决定
+    /// 是否把错误暴露给客户端（forward/record 返回错误；mock_and_record 仍返回 Mock）。
+    async fn execute_forward(&self, ex: &Exchange, event: &mut RequestEvent) -> ForwardAttempt {
+        event.forwarded = true;
+        let target = match &ex.runtime.service.upstream {
+            UpstreamConfig::None => {
+                return ForwardAttempt::Error {
+                    status: 404,
+                    code: "NO_ROUTE",
+                    message: "no upstream configured for service".into(),
+                };
+            }
+            UpstreamConfig::Fixed { url } => url.clone(),
+            UpstreamConfig::Nacos {
+                connection_id,
+                service_name,
+                namespace,
+                group,
+                healthy_only,
+                ..
+            } => {
+                let Some(resolver) = &self.deps.nacos_resolver else {
+                    return ForwardAttempt::Error {
+                        status: 503,
+                        code: "NACOS_UPSTREAM_UNAVAILABLE",
+                        message: "Nacos upstream resolver is not configured".into(),
+                    };
+                };
+                match resolver
+                    .resolve_nacos(
+                        connection_id,
+                        service_name,
+                        namespace.as_deref(),
+                        group.as_deref(),
+                        *healthy_only,
+                        ex.runtime.advertise_addr.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(target) => {
+                        if target.stale {
+                            event.upstream_error = Some("NACOS_STALE_CACHE".into());
+                        }
+                        target.base_url
+                    }
+                    Err(ResolveUpstreamError::NoInstance) => {
+                        return ForwardAttempt::Error {
+                            status: 503,
+                            code: "NACOS_NO_UPSTREAM_INSTANCE",
+                            message: "no healthy upstream instance found in Nacos".into(),
+                        };
+                    }
+                    Err(ResolveUpstreamError::Unavailable(msg)) => {
+                        return ForwardAttempt::Error {
+                            status: 503,
+                            code: "NACOS_UPSTREAM_UNAVAILABLE",
+                            message: msg,
+                        };
+                    }
+                }
+            }
+        };
+        let mut headers = ex.header_map.clone();
+        if ex.runtime.scenario_override.enabled
+            && let Ok(name) =
+                HeaderName::from_bytes(ex.runtime.scenario_override.header_name.as_bytes())
+        {
+            headers.remove(name);
+        }
+        strip_hop_by_hop_headers(&mut headers);
+        let upstream_started = Instant::now();
+        let result = self
+            .upstream
+            .forward(UpstreamRequest {
+                method: ex.method.clone(),
+                path_and_query: ex.meta.url.clone(),
+                headers,
+                body: ex.body.clone(),
+                base_url: target,
+                tls_verify: ex.runtime.service.tls_verify,
+                connect_timeout_ms: ex.runtime.service.connect_timeout_ms.max(1),
+                read_timeout_ms: ex.runtime.service.read_timeout_ms.max(1),
+                max_response_bytes: ex.runtime.limits.max_response_bytes,
+            })
+            .await;
+        match result {
             Ok(resp) => {
-                let (parts, body) = resp.into_parts();
-                let bytes = body.collect().await?.to_bytes();
-
-                // 解压响应
-                let body_str = decode_response(&parts.headers, &bytes);
-
-                // 如果是 mock 且转发，返回 mock 响应
-                if is_mock {
-                    let mock_resp = build_mock_response(&active_content);
-                    (mock_resp, body_str)
+                event.upstream_address = Some(resp.address.clone());
+                event.upstream_status = Some(resp.status);
+                event.upstream_duration_ms = Some(upstream_started.elapsed().as_millis() as u64);
+                let is_head = ex.meta.method.eq_ignore_ascii_case("HEAD");
+                let mut headers = resp.headers;
+                let logical_len = resp.body.len();
+                let body = if is_head {
+                    if let Some(cl) = resp.declared_content_length {
+                        headers.push(HeaderEntry::new("Content-Length", cl.to_string()));
+                    }
+                    Bytes::new()
                 } else {
-                    let resp = Response::from_parts(parts, full(bytes));
-                    (resp, body_str)
+                    resp.body.clone()
+                };
+                let content_type = content_type_of_headers(&headers);
+                let charset = content_type
+                    .as_deref()
+                    .and_then(|ct| MockResponseSpec::content_type_charset(ct).ok().flatten());
+                let built = BuiltResponse {
+                    status: resp.status,
+                    headers,
+                    body,
+                    logical_body_len: logical_len,
+                    effective_content_type: content_type.clone().unwrap_or_default(),
+                    charset,
+                    warning: None,
+                };
+                event.response_status = Some(built.status);
+                event.response_headers = built.headers.clone();
+                event.response_source = Some("upstream".into());
+                let raw = if is_head {
+                    Bytes::new()
+                } else {
+                    resp.body.clone()
+                };
+                ForwardAttempt::Upstream {
+                    built,
+                    raw,
+                    content_type,
                 }
             }
             Err(e) => {
-                error!("Error forwarding request: {}", e);
-                // 开启 mock（转发录制模式）时，上游转发失败仍应返回 mock 响应
-                if is_mock {
-                    let mock_resp = build_mock_response(&active_content);
-                    (mock_resp, e.to_string())
-                } else {
-                    let resp = build_error_response(&e.to_string());
-                    (resp, e.to_string())
+                event.upstream_duration_ms = Some(upstream_started.elapsed().as_millis() as u64);
+                event.upstream_error = Some(e.to_string());
+                let (status, code, message) = match e {
+                    UpstreamError::Timeout(m) => (504, "UPSTREAM_TIMEOUT", m),
+                    UpstreamError::ResponseTooLarge => (
+                        502,
+                        "UPSTREAM_RESPONSE_TOO_LARGE",
+                        format!(
+                            "upstream response exceeded {} bytes",
+                            ex.runtime.limits.max_response_bytes
+                        ),
+                    ),
+                    UpstreamError::InvalidUrl(m) => (502, "UPSTREAM_UNREACHABLE", m),
+                    UpstreamError::Unreachable(m) => (502, "UPSTREAM_UNREACHABLE", m),
+                };
+                ForwardAttempt::Error {
+                    status,
+                    code,
+                    message,
                 }
             }
         }
-    } else {
-        // 直接返回 mock 响应
-        let mock_resp = build_mock_response(&active_content);
-        (mock_resp, String::new())
-    };
-
-    if delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 
-    // 采集最终返回给客户端的响应头
-    let response_headers = headers_to_map(response.headers());
-
-    // 发送事件
-    let event = ResponseEvent::new(
-        config.id.clone(),
-        config.name.clone(),
-        url,
-        url_pattern,
-        method,
-        is_regex,
-        matched_rule_id,
-        is_mock,
-        forward_and_record,
-        response_body,
-        mock_body_for_event,
-    );
-    let event = ResponseEvent {
-        request_body,
-        request_headers,
-        response_headers,
-        ..event
-    };
-
-    if let Err(e) = event_emitter.emit(event).await {
-        error!("Error emitting event: {}", e);
+    fn finish_built(
+        &self,
+        ex: &Exchange,
+        mut event: RequestEvent,
+        built: BuiltResponse,
+        source: &str,
+    ) -> Response<Full<Bytes>> {
+        event.response_status = Some(built.status);
+        event.response_headers = built.headers.clone();
+        event.response_source = Some(source.to_string());
+        let raw = if ex.meta.method.eq_ignore_ascii_case("HEAD") {
+            Bytes::new()
+        } else {
+            built.body.clone()
+        };
+        let ct = Some(built.effective_content_type.clone());
+        self.capture_event(ex, event, raw, ct);
+        self.log_request(ex, built.status, None);
+        built_to_http(&built)
     }
 
-    Ok(response)
-}
+    fn error_http_response(
+        &self,
+        ex: &Exchange,
+        status: u16,
+        code: &str,
+        message: &str,
+    ) -> Response<Full<Bytes>> {
+        let (response, _headers, body) =
+            build_error_response(status, code, message, &ex.meta.request_id);
+        let mut response = response;
+        if ex.meta.method.eq_ignore_ascii_case("HEAD") {
+            let len = body.len();
+            let (mut parts, _) = response.into_parts();
+            if let Ok(v) = hyper::header::HeaderValue::from_str(&len.to_string()) {
+                parts.headers.insert(hyper::header::CONTENT_LENGTH, v);
+            }
+            response = Response::from_parts(parts, Full::new(Bytes::new()));
+        }
+        response
+    }
 
-fn headers_to_map(headers: &hyper::header::HeaderMap) -> HashMap<String, String> {
-    headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|v| (name.as_str().to_lowercase(), v.to_string()))
-        })
-        .collect()
-}
+    /// 把错误写入事件字段（response_*、response_source=error、error_code/message），
+    /// 返回捕获用的 event body 字节与 content-type。
+    fn set_event_error(
+        &self,
+        ex: &Exchange,
+        event: &mut RequestEvent,
+        status: u16,
+        code: &str,
+        message: &str,
+    ) -> (Bytes, Option<String>) {
+        let (_response, headers, body) =
+            build_error_response(status, code, message, &ex.meta.request_id);
+        event.response_status = Some(status);
+        event.response_headers = headers;
+        event.response_source = Some("error".into());
+        event.error_code = Some(code.to_string());
+        event.error_message = Some(message.to_string());
+        let raw = if ex.meta.method.eq_ignore_ascii_case("HEAD") {
+            Bytes::new()
+        } else {
+            Bytes::from(body)
+        };
+        (raw, Some("application/json;charset=UTF-8".to_string()))
+    }
 
-/// 解压响应内容
-fn decode_response(headers: &hyper::header::HeaderMap, bytes: &Bytes) -> String {
-    let content_encoding = headers
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    fn finish_error(
+        &self,
+        ex: &Exchange,
+        mut event: RequestEvent,
+        status: u16,
+        code: &str,
+        message: &str,
+    ) -> Response<Full<Bytes>> {
+        let (raw, content_type) = self.set_event_error(ex, &mut event, status, code, message);
+        let response = self.error_http_response(ex, status, code, message);
+        self.capture_event(ex, event, raw, content_type);
+        self.log_request(ex, status, None);
+        response
+    }
 
-    if content_encoding.to_lowercase().contains("gzip")
-        || content_encoding.to_lowercase().contains("deflate")
-    {
-        let mut decoder = GzDecoder::new(&bytes[..]);
-        let mut decompressed = Vec::new();
-        if std::io::Read::read_to_end(&mut decoder, &mut decompressed).is_ok() {
-            return String::from_utf8_lossy(&decompressed).into_owned();
+    fn capture_event(
+        &self,
+        ex: &Exchange,
+        mut event: RequestEvent,
+        response_body_raw: Bytes,
+        response_content_type: Option<String>,
+    ) {
+        event.completed_at_ms = now_ms();
+        event.total_duration_ms = ex.started.elapsed().as_millis() as u64;
+        if let Some(sink) = &self.deps.event_sink {
+            sink.capture(EventDraft {
+                event,
+                request_body_raw: ex.body.clone(),
+                response_body_raw,
+                request_content_type: ex.meta.request_ct.clone(),
+                response_content_type,
+                service_redaction: ex.runtime.service.redaction.clone(),
+            });
         }
     }
 
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// 构建 mock 响应
-fn build_mock_response(content: &str) -> Response<HttpBody> {
-    let body = content.to_string();
-    Response::builder()
-        .status(200)
-        .header("Content-Type", "application/json;charset=UTF-8")
-        .header("Transfer-Encoding", "chunked")
-        .body(full(body))
-        .expect("Failed to build mock response")
-}
-
-/// 构建脚本响应
-fn build_script_response(script_response: ScriptMockResponse) -> Response<HttpBody> {
-    let mut builder = Response::builder().status(script_response.status);
-    for (key, value) in script_response.headers {
-        builder = builder.header(key, value);
+    fn log_request(&self, ex: &Exchange, status: u16, upstream: Option<&str>) {
+        log::info!(
+            "request_id={} service_id={} method={} path={} status={} rule_id={:?} mode={:?} upstream={} duration_ms={}",
+            ex.meta.request_id,
+            ex.runtime.service.id,
+            ex.meta.method,
+            ex.ctx.path,
+            status,
+            ex.base_event.matched_rule_id,
+            ex.base_event.mode,
+            upstream.unwrap_or("-"),
+            ex.started.elapsed().as_millis()
+        );
     }
-    builder
-        .body(full(script_response.body))
-        .expect("Failed to build script response")
 }
 
-/// 构建错误响应
-fn build_error_response(message: &str) -> Response<HttpBody> {
-    let body = serde_json::json!({
-        "error": message,
-        "code": 500
-    })
-    .to_string();
-
-    Response::builder()
-        .status(500)
-        .header("Content-Type", "application/json;charset=UTF-8")
-        .body(full(body))
-        .expect("Failed to build error response")
+struct RequestMeta {
+    request_id: String,
+    method: String,
+    url: String,
+    request_ct: Option<String>,
 }
 
-/// 创建 Full body
-fn full<T: Into<Bytes>>(chunk: T) -> HttpBody {
-    Full::new(chunk.into())
-        .map_err(|never| match never {})
-        .boxed()
+struct Exchange {
+    runtime: Arc<RuntimeConfig>,
+    meta: RequestMeta,
+    base_event: RequestEvent,
+    body: Bytes,
+    header_map: HeaderMap,
+    method: Method,
+    ctx: RequestContext,
+    started: Instant,
+    request_headers: Vec<HeaderEntry>,
+}
+
+mod private {
+    use super::*;
+
+    pub fn collect_sensitive_values(headers: &[HeaderEntry], service: &MockService) -> Vec<String> {
+        let mut names: Vec<String> = crate::domain::DEFAULT_SENSITIVE_HEADERS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if let Some(redaction) = &service.redaction
+            && let Some(extra) = &redaction.headers
+        {
+            for h in extra {
+                names.push(h.to_ascii_lowercase());
+            }
+        }
+        headers
+            .iter()
+            .filter(|h| names.contains(&h.name.to_ascii_lowercase()) && !h.value.is_empty())
+            .map(|h| h.value.clone())
+            .collect()
+    }
+}
+
+fn headers_multi_map(headers: &HeaderMap) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, value) in headers.iter() {
+        out.entry(name.as_str().to_ascii_lowercase())
+            .or_default()
+            .push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+    }
+    out
+}
+
+fn map_script_error(err: &MockproxyrsError) -> (u16, &'static str, String) {
+    match err {
+        MockproxyrsError::ScriptTimeout(m) => (500, "SCRIPT_TIMEOUT", m.clone()),
+        MockproxyrsError::ScriptBusy(m) => (503, "SCRIPT_BUSY", m.clone()),
+        MockproxyrsError::InvalidResponse(m) => (500, "INVALID_RESPONSE", m.clone()),
+        MockproxyrsError::InvalidArgument(m) => (500, "INVALID_ARGUMENT", m.clone()),
+        MockproxyrsError::Crypto(m) => (500, "CRYPTO_FAILED", m.clone()),
+        MockproxyrsError::KeyRefNotFound(m) => (500, "KEY_REF_NOT_FOUND", m.clone()),
+        MockproxyrsError::SecretNotFound(m) => (500, "SECRET_NOT_FOUND", m.clone()),
+        MockproxyrsError::UnsupportedAlgorithm(m) => (500, "UNSUPPORTED_ALGORITHM", m.clone()),
+        MockproxyrsError::UnsupportedKeyFormat(m) => (500, "UNSUPPORTED_KEY_FORMAT", m.clone()),
+        MockproxyrsError::InvalidPkcs12(m) => (500, "INVALID_PKCS12", m.clone()),
+        MockproxyrsError::Script(m) => {
+            if let Some(code) = known_host_error_code(m) {
+                (500, code, m.clone())
+            } else {
+                (500, "SCRIPT_ERROR", m.clone())
+            }
+        }
+        other => (500, "SCRIPT_ERROR", other.to_string()),
+    }
+}
+
+fn known_host_error_code(message: &str) -> Option<&'static str> {
+    const CODES: &[&str] = &[
+        "INVALID_ARGUMENT",
+        "CRYPTO_FAILED",
+        "KEY_REF_NOT_FOUND",
+        "SECRET_NOT_FOUND",
+        "UNSUPPORTED_ALGORITHM",
+        "UNSUPPORTED_KEY_FORMAT",
+        "INVALID_PKCS12",
+        "INVALID_RESPONSE",
+    ];
+    for code in CODES {
+        if message.contains(&format!("{}:", code)) || message.starts_with(code) {
+            return Some(code);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::MockResponseVariant;
-    use hyper::header::HeaderMap;
 
     #[test]
-    fn test_decode_response_plain() {
-        let headers = HeaderMap::new();
-        let bytes = Bytes::from("Hello, World!");
-
-        let result = decode_response(&headers, &bytes);
-        assert_eq!(result, "Hello, World!");
-    }
-
-    #[test]
-    fn test_decode_response_gzip() {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-        use std::io::Write;
-
+    fn test_headers_multi_map_keeps_duplicates() {
         let mut headers = HeaderMap::new();
-        headers.insert("content-encoding", "gzip".parse().unwrap());
-
-        // Compress the content
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(b"Hello, Gzip!").unwrap();
-        let compressed = encoder.finish().unwrap();
-        let bytes = Bytes::from(compressed);
-
-        let result = decode_response(&headers, &bytes);
-        assert_eq!(result, "Hello, Gzip!");
-    }
-
-    #[test]
-    fn test_decode_response_deflate() {
-        // deflate encoding is also handled by GzDecoder in this implementation
-        let mut headers = HeaderMap::new();
-        headers.insert("content-encoding", "deflate".parse().unwrap());
-
-        let bytes = Bytes::from("test content");
-        let result = decode_response(&headers, &bytes);
-        // Since we're not actually compressing with deflate, this will return the raw bytes
-        // The function tries to decode but falls back to raw bytes on error
-        assert!(!result.is_empty());
-    }
-
-    #[test]
-    fn test_build_mock_response() {
-        let content = r#"{"code": 200, "message": "success"}"#;
-        let response = build_mock_response(content);
-
-        assert_eq!(response.status(), 200);
+        headers.append("x-a", "1".parse().unwrap());
+        headers.append("x-a", "2".parse().unwrap());
+        let map = headers_multi_map(&headers);
         assert_eq!(
-            response.headers().get("Content-Type").unwrap(),
-            "application/json;charset=UTF-8"
+            map.get("x-a").unwrap(),
+            &vec!["1".to_string(), "2".to_string()]
         );
     }
 
     #[test]
-    fn test_build_script_response() {
-        let response = build_script_response(ScriptMockResponse {
-            status: 201,
-            headers: HashMap::from([("x-test".to_string(), "ok".to_string())]),
-            body: "created".to_string(),
-        });
-
-        assert_eq!(response.status(), 201);
-        assert_eq!(response.headers().get("x-test").unwrap(), "ok");
-    }
-
-    #[test]
-    fn test_build_error_response() {
-        let message = "Internal server error";
-        let response = build_error_response(message);
-
-        assert_eq!(response.status(), 500);
+    fn test_build_error_mapping() {
         assert_eq!(
-            response.headers().get("Content-Type").unwrap(),
-            "application/json;charset=UTF-8"
+            map_script_error(&MockproxyrsError::ScriptTimeout("x".into())).1,
+            "SCRIPT_TIMEOUT"
         );
-    }
-
-    #[test]
-    fn test_full_body() {
-        let body = full("test content");
-        // Just verify it doesn't panic
-        let _ = body;
-    }
-
-    /// 探测一个空闲的本地端口（绑定后立即释放，存在极小的竞争窗口，测试场景可接受）
-    async fn probe_free_port() -> SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("failed to bind probe listener");
-        let addr = listener.local_addr().expect("failed to read local addr");
-        drop(listener);
-        addr
-    }
-
-    /// 启动一个指向“必然连接失败”上游的代理服务器
-    ///
-    /// `setup` 在服务器启动前注入规则（matcher 随规则表一并构建，保持两份存储一致）。
-    /// 返回（代理地址，关闭信号发送端）。上游端口通过先绑定后释放获得，
-    /// 保证转发时连接被立即拒绝，触发转发失败分支。
-    async fn spawn_proxy_with_unreachable_upstream<F>(setup: F) -> (SocketAddr, watch::Sender<bool>)
-    where
-        F: FnOnce(&mut HashMap<String, MockRule>),
-    {
-        let proxy_addr = probe_free_port().await;
-        let upstream_addr = probe_free_port().await;
-
-        let config = MockService::new(
-            "svc-1".to_string(),
-            "test-svc".to_string(),
-            proxy_addr.to_string(),
-            format!("http://{}", upstream_addr),
+        assert_eq!(
+            map_script_error(&MockproxyrsError::ScriptBusy("x".into())).1,
+            "SCRIPT_BUSY"
         );
-
-        let mut rules_map = HashMap::new();
-        setup(&mut rules_map);
-        let rules = Arc::new(RwLock::new(rules_map));
-        let matcher = Arc::new(RwLock::new(RuleMatcher::build(&*rules.read().await)));
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let server = ProxyServer::new(
-            config,
-            rules.clone(),
-            Arc::new(crate::event::NoopEmitter),
-            matcher,
-            Arc::new(ScriptEngine::new().expect("failed to create script engine")),
-            shutdown_tx.clone(),
+        assert_eq!(
+            map_script_error(&MockproxyrsError::Script(
+                "KEY_REF_NOT_FOUND: missing".into()
+            ))
+            .1,
+            "KEY_REF_NOT_FOUND"
         );
-
-        tokio::spawn(async move {
-            server
-                .start(shutdown_rx)
-                .await
-                .expect("proxy server failed to start");
-        });
-
-        (proxy_addr, shutdown_tx)
-    }
-
-    /// 向代理发送 GET 请求并返回响应
-    ///
-    /// 代理端口绑定是异步的，连接失败时短暂重试。
-    async fn send_get(proxy_addr: SocketAddr, path: &str) -> Response<hyper::body::Incoming> {
-        let client =
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build_http::<Full<Bytes>>();
-        let uri: hyper::Uri = format!("http://{}{}", proxy_addr, path)
-            .parse()
-            .expect("invalid request uri");
-
-        let mut last_err = None;
-        for _ in 0..50 {
-            match client.get(uri.clone()).await {
-                Ok(resp) => return resp,
-                Err(e) => {
-                    last_err = Some(e);
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-        }
-        panic!(
-            "proxy did not become reachable: {:?}",
-            last_err.expect("no error recorded")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_forward_error_with_mock_returns_mock_response() {
-        // 开启 mock 且转发录制：上游连接失败时仍应返回 mock 响应
-        let (proxy_addr, shutdown_tx) = spawn_proxy_with_unreachable_upstream(|rules| {
-            let rule = MockRule::new(
-                "rule-1".to_string(),
-                "svc-1".to_string(),
-                "/api/test".to_string(),
-                false,
-                crate::domain::Method::All,
-                true,
-                true,
-                r#"{"mocked":true}"#.to_string(),
-                None,
-                false,
-            );
-            rules.insert(rule.id.clone(), rule);
-        })
-        .await;
-
-        let resp = send_get(proxy_addr, "/api/test").await;
-        assert_eq!(resp.status(), 200);
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .expect("failed to read body")
-            .to_bytes();
-        assert_eq!(body, r#"{"mocked":true}"#);
-
-        shutdown_tx.send(true).expect("failed to send shutdown");
-    }
-
-    #[tokio::test]
-    async fn test_forward_error_without_mock_returns_error_response() {
-        // 未开启 mock（纯透传）：上游连接失败时返回错误响应
-        let (proxy_addr, shutdown_tx) = spawn_proxy_with_unreachable_upstream(|_rules| {}).await;
-
-        let resp = send_get(proxy_addr, "/api/other").await;
-        assert_eq!(resp.status(), 500);
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .expect("failed to read body")
-            .to_bytes();
-        assert!(String::from_utf8_lossy(&body).contains("\"code\":500"));
-
-        shutdown_tx.send(true).expect("failed to send shutdown");
-    }
-
-    /// 激活的响应变体是脚本时，走脚本路径并返回脚本输出；默认响应的类型被变体覆盖
-    #[tokio::test]
-    async fn test_active_script_variant_runs_script() {
-        let (proxy_addr, shutdown_tx) = spawn_proxy_with_unreachable_upstream(|rules| {
-            let mut rule = MockRule::new(
-                "rule-script".to_string(),
-                "svc-1".to_string(),
-                "/api/script".to_string(),
-                false,
-                crate::domain::Method::All,
-                true,
-                false,
-                r#"{"default":true}"#.to_string(),
-                None,
-                false,
-            );
-            // 默认响应是静态 JSON，但选中的变体是脚本
-            rule.response_variants = vec![MockResponseVariant {
-                id: "v-script".to_string(),
-                rule_id: "rule-script".to_string(),
-                name: "动态".to_string(),
-                kind: ResponseKind::Script,
-                content: r#"return { status: 201, body: JSON.stringify({ from: 'script', q: request.query.name }) };"#.to_string(),
-            }];
-            rule.selected_variant_id = Some("v-script".to_string());
-            rules.insert(rule.id.clone(), rule);
-
-            // 对照：默认响应是脚本，选中静态变体 → 走静态
-            let mut rule = MockRule::new(
-                "rule-static".to_string(),
-                "svc-1".to_string(),
-                "/api/static".to_string(),
-                false,
-                crate::domain::Method::All,
-                true,
-                false,
-                "return { status: 500, body: 'should not run' };".to_string(),
-                None,
-                true,
-            );
-            rule.response_variants = vec![MockResponseVariant {
-                id: "v-static".to_string(),
-                rule_id: "rule-static".to_string(),
-                name: "周定".to_string(),
-                kind: ResponseKind::Static,
-                content: r#"{"from":"variant"}"#.to_string(),
-            }];
-            rule.selected_variant_id = Some("v-static".to_string());
-            rules.insert(rule.id.clone(), rule);
-        })
-        .await;
-
-        // 脚本变体：状态码与请求上下文都来自脚本
-        let resp = send_get(proxy_addr, "/api/script?name=abc").await;
-        assert_eq!(resp.status(), 201);
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .expect("failed to read body")
-            .to_bytes();
-        assert_eq!(body, r#"{"from":"script","q":"abc"}"#);
-
-        // 默认响应是脚本，但激活的是静态变体 → 返回静态内容，不跑脚本
-        let resp = send_get(proxy_addr, "/api/static").await;
-        assert_eq!(resp.status(), 200);
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .expect("failed to read body")
-            .to_bytes();
-        assert_eq!(body, r#"{"from":"variant"}"#);
-
-        shutdown_tx.send(true).expect("failed to send shutdown");
+        let _ = build_from_parts;
     }
 }

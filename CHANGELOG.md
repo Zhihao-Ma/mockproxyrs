@@ -4,6 +4,41 @@
 
 ## [Unreleased]
 
+### 新增规则模式 `mock_and_record`（返回 Mock + 转发记录真实响应）
+- 处理模式新增第 4 种 `mock_and_record`（界面「Mock 并记录」）：客户端仍收到规则 Mock 响应（静态或脚本），同时同步转发真实上游并把真实响应记录到事件（可查看、可转为规则/响应变体）
+- 无上游或上游转发失败时客户端仍返回 Mock 响应；事件记录 `NO_ROUTE` / `UPSTREAM_*` 错误摘要。事件标记 `mode=mock_and_record`、`isMock=true`、`forwarded=true`、`isRecording=true`，`response_*` 为已采集的真实上游响应（供查看/转规则），`response_source=upstream|error`
+- 旧字段 `forward_and_record` 仍保持已移除（显式传入返回 `LEGACY_FIELD_REMOVED`）；旧迁移规则可显式选择 `mock_and_record` 恢复旧行为；MCP、导入导出、事件筛选、网络监控与规则编辑界面同步支持
+- 迁移 `013_add_mock_and_record_mode.sql` 重建 `mock_rule` 扩展 mode CHECK 约束（保留数据、group_id 与索引）
+
+### 服务编辑弹窗简化（前端开发友好）
+- 编辑服务默认只显示旧版三件套：服务名称、监听地址、目标地址（填写=固定上游、留空=仅 Mock，并恢复目标地址历史下拉）；服务 Key、Nacos 服务发现、Profile 与网络、Nacos 注册、服务级脱敏收进「高级设置」
+- 「高级设置」位于弹窗 footer 左侧（右侧仍为取消/保存），默认收起；服务已有高级配置时自动展开，折叠态显示已配置高级项摘要 chip 可点击展开；保存校验命中隐藏字段时自动展开并提示
+- 新建服务仍走侧边栏的简单表单，未受影响
+
+### 合并自 v0.5.0-beta.1：单实例、规则分组与冲突校验
+- **桌面单实例**：重复启动只唤起已有主窗口（不新建进程/窗口，不初始化日志、DB、脚本引擎或端口）；关闭主窗口即退出（含 macOS）并释放端口；单实例锁用 OS 文件锁实现，崩溃自动释放；锁按「用户 + 数据目录」作用域（不同 `--data-dir` 可并存，同一数据目录互斥）；dev 与 release 使用独立数据目录（`mockproxyrs-dev`）与默认 MCP 端口（dev 27121 / release 27120）
+- **规则分组**：服务内分组 CRUD、规则归属独立写入（`set_rule_group`，`update_rule` 不覆盖 `groupId`）；侧边栏分组树 + 新建/重命名/两种删除/拖拽与右键移动；Mock 规则页按分组展示、「展示全部/仅展示当前分组」筛选、全部展开/收起（同时作用于分组与规则卡片）、分组三态批量启用与服务级「全部启用」；清空规则保留分组；删除分组保留规则或连带删除
+- **冲突校验**：`core/conflict.rs` 纯函数分析已启用规则，与运行时一致：同场景隔离、同条件指纹分组、全序取赢家（C1 精确重复、C2 正则同模式重复为 error；C4 精确遮挡正则为 info；C5 不报；C3 留待运行时），经 IPC（`analyze_rule_conflicts`）与 MCP（`list_rule_conflicts`）暴露；非阻断，报告携带参与规则明细、`scenarioId`、`conditional` 与 `winRuleId`
+- **匹配确定性统一**：`priority` 降序 → 6 档匹配顺序 → `createdAt` 降序（较新者优先）→ `id` 降序，匹配器与冲突分析器共用 `MatchRankKey`；`createdAt` 由插入事务单调分配；重复匹配条件不再以 `DUPLICATE_RULE` 拒绝保存，改为冲突提示
+- **MCP 对齐**：新增分组/批量/冲突 8 个工具（`list_rule_groups`、`create_rule_group`、`rename_rule_group`、`delete_rule_group`、`set_rule_group`、`set_rule_group_enabled`、`set_service_rules_enabled`、`list_rule_conflicts`），`instructions` 同步
+- **事件**：新增 `batchEnabled`、`rulesCleared`、`ruleGroupCreated/Updated/Deleted` 轻量事件；批量操作后端单事务 + 单次快照刷新 + 单条事件
+
+### M1：后端联调能力（Spring Cloud + Nacos 2.3.0）
+- **处理模式 `mode`**：用 `mock` / `forward` / `record` 取代 `forward_and_record`（后续在 Unreleased 中新增 `mock_and_record` 恢复“返回 Mock + 转发记录真实响应”能力）；旧数据迁移后带 `requiresModeChoice` 标记，选择模式前不能启用；MCP 显式传 `forward_and_record` 返回 `LEGACY_FIELD_REMOVED`
+- **结构化响应**：状态码、响应头（保留重复、拒绝 hop-by-hop/非法头）、Content-Type、charset（UTF-8/GBK/GB18030）、`bodyEncoding`（text/base64）与 body 统一为 `MockResponseSpec`，默认响应与响应变体共用；旧 `mockResponse`/`useScript` 保持读写兼容（同时传新旧字段返回 `RESPONSE_CONFLICT`）
+- **确定性匹配**：`priority` + 6 档匹配顺序 + 创建顺序决胜（较新者优先，合并 v0.5 后统一）；禁用规则不参与匹配；方法扩展 PATCH/HEAD/OPTIONS；Header/Query 条件
+- **场景**：每服务 `default` + 自定义场景，激活切换立即生效并持久化；删除预览影响；`clone_scenario` 深复制规则与变体（重映射变体 id）
+- **故障注入**：`status_error` / `timeout` / `connection_reset` 等；延迟独立于故障
+- **事件与脱敏**：所有请求生成 `RequestEvent` 并持久化（保留 7 天/最多 10000 条可配）；异步有界队列不阻塞代理；默认脱敏 Authorization/Cookie/Set-Cookie 等敏感头与可配置 body 规则，raw 模式默认关闭且需确认；查询/计数/清空/导出/`convert_event_to_rule`；MCP 始终返回安全投影
+- **脚本能力**：每请求独立 QuickJS 上下文与并发/超时隔离；新增 `request.bodyBase64`、charset 编解码、keyRef crypto host API（SHA-256/SHA-1、HMAC-SHA256、Base64/Hex、AES-128/256-CBC PKCS#7、RSA PKCS#1 SHA-256/SHA-1 签名验签与加密解密、randomBytes）
+- **银行类 Profile 与 KeyRef**：Profile 默认字符集/回调模板、KeyRef（PEM 私钥/公钥、证书、对称密钥、raw secret、PKCS#12）只写不回显，导出仅引用名；模板与测试向量见 `docs/design/templates/`
+- **Nacos 2.3.0 接入**：连接（鉴权开/关、环境变量凭证、TLS 校验）、实例注册/心跳/注销/断线重试、动态 reconcile；上游服务发现排除 `mockproxy=true` 与自身，无实例返回 503 `NACOS_NO_UPSTREAM_INSTANCE`；生产环境硬阻断、共享默认 namespace/group 需显式确认；注册/发现可分离配置
+- **导入导出**：YAML/JSON 统一 schema v1，`dry_run` 预览、`prune`、secret 字段扫描与导出脱敏警告；`KEY_REF_SECRET_REQUIRED` 提示补传密钥
+- **控制层与 MCP**：新增平台无关 `ControlService`（Tauri IPC 与 MCP 共用）；MCP 默认随应用启动（127.0.0.1:27120，DB 持久化偏好），Host/Origin 校验；工具覆盖服务生命周期、结构化响应、场景、故障、事件、导入导出、Nacos 状态、Profile/KeyRef、设置；`instructions` 更新
+- **桌面端运行**：数据目录 `--data-dir`/`MOCKPROXYRS_DATA_DIR`/平台默认；启动失败（DB 损坏/迁移失败）结构化错误页；服务 4 态与 `boundAddr`/Nacos 状态展示；`restart_service`
+- **接入文档**：`docs/guides/third-party-base-url.md`（Feign/RestTemplate/WebClient/SDK/Vite 覆盖 base URL）、`docs/guides/nacos-local.md`（Nacos 2.3.0 + Spring Boot 2.7 本地/NAS 接入）、`docs/verification/m1-verification-report.md`
+
+
 ## [0.4.0] - 2026-12-19
 
 ### 规则命名 / Rule Names

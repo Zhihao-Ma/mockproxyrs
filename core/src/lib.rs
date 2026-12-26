@@ -17,6 +17,8 @@
 //! 提供平台无关的反向代理和 Mock 功能。
 
 pub mod changelog;
+pub mod conflict;
+pub mod control;
 pub mod domain;
 pub mod error;
 pub mod event;
@@ -26,9 +28,9 @@ pub mod proxy;
 pub mod repository;
 
 // 重导出常用类型
-pub use domain::{MockResponseVariant, MockRule, MockService, ResponseEvent, ServiceStatus};
+pub use domain::{MockResponseVariant, MockRule, MockService, RequestEvent};
 pub use error::{MockproxyrsError, Result};
-pub use event::EventEmitter;
+pub use event::{EventService, EventSink};
 pub use mock::{RequestContext, ScriptEngine, ScriptMockResponse, execute_script};
-pub use proxy::RuleStore;
+pub use proxy::ProxyServer;
 pub use repository::MockRepository;

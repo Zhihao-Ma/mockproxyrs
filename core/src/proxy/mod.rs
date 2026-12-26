@@ -9,13 +9,18 @@
 //! - [`CompiledRule`] - 编译后的规则，用于高效匹配
 //! - [`UpstreamClient`] - 上游客户端，转发请求到目标服务器
 
-mod client;
-mod matcher;
-mod rule_store;
-mod server;
+pub mod client;
+pub mod matcher;
+pub mod response;
+pub mod server;
 
-pub use client::UpstreamClient;
-pub use matcher::CompiledRule;
-pub use matcher::RuleMatcher;
-pub use rule_store::RuleStore;
-pub use server::ProxyServer;
+pub use client::{
+    UpstreamClient, UpstreamError, UpstreamRequest, UpstreamResponse, strip_hop_by_hop_headers,
+};
+pub use matcher::{
+    CompiledRule, MatchResult, MatchTier, RuleMatcher, RuleSnapshot, UnmatchedReason,
+};
+pub use server::{
+    NacosResolvedTarget, NacosUpstreamResolver, ProxyDeps, ProxyError, ProxyServer,
+    ResolveUpstreamError, RuntimeConfig,
+};

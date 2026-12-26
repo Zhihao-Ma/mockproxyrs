@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "profileKey": "bank-a",
+  "description": "Profile A synthetic vectors: JSON + RSA/SHA-256 sign/verify + AES-128-CBC encrypt/decrypt. Test-only keys; never use in real environments.",
+  "testOnly": true,
+  "keys": {
+    "rsaPrivatePem": "keys/rsa_private_test.pem",
+    "rsaPublicPem": "keys/rsa_public_test.pem",
+    "keyRefs": {
+      "rsa-signing-private": {
+        "keyType": "pem_private_key",
+        "format": "pem",
+        "valueFile": "keys/rsa_private_test.pem",
+        "algorithmHint": "RSA_PKCS1_SHA256"
+      },
+      "rsa-signing-public": {
+        "keyType": "pem_public_key",
+        "format": "pem_public",
+        "valueFile": "keys/rsa_public_test.pem",
+        "algorithmHint": "RSA_PKCS1_SHA256"
+      },
+      "aes-128-key": {
+        "keyType": "symmetric_key",
+        "format": "raw_base64",
+        "value": "ABEiM0RVZneImaq7zN3u/w==",
+        "algorithmHint": "AES-128-CBC"
+      }
+    }
+  },
+  "requests": [
+    {
+      "name": "valid-signed-encrypted",
+      "method": "POST",
+      "path": "/api/profile-a/pay",
+      "headers": {
+        "Content-Type": "application/json;charset=UTF-8",
+        "X-Timestamp": "1767225600",
+        "X-Signature": "upPPBws2V0iXpP/aNhQEAqZbxN53c+idHV1ZrL30nBwHaWkKTtDBvVwGTpYHjzynHil3j/AFFKdN1EFstEQWXYap79Jvj86bJgmBb/hGbVI1EL9a4/gnb2l3kMOVSZMc0WsfLqoi0rLWgGXo+6HbmTIcalLZapX8s0ICA/9S6+XgApNP+m/62f9gnrGPS5GOBaI9/ZK4jsu7kHK5cjM8bm2YdPs3/dyokVv0T4nVi4l3Rmhs2qoFaK0oMCLXQ7RNPyiVtXxbct4upGMglrleNS/+l5PrO/eD8yZSAxHk2xUwhli07p16ARKaPSofWNiD6IJTMXs1KXX3/jy59UVxuQ=="
+      },
+      "requestBody": "{\"payloadCipher\":\"DLXTGJa7WRey36xDr8L14dAGdgX/GTFPxnEwq5QKR6k=\",\"iv\":\"/+7dzLuqmYh3ZlVEMyIRAA==\",\"clientId\":\"ac15-profile-a\"}",
+      "requestBodyBase64": "eyJwYXlsb2FkQ2lwaGVyIjoiRExYVEdKYTdXUmV5MzZ4RHI4TDE0ZEFHZGdYL0dURlB4bkV3cTVRS1I2az0iLCJpdiI6Ii8rN2R6THVxbVloM1psVkVNeUlSQUE9PSIsImNsaWVudElkIjoiYWMxNS1wcm9maWxlLWEifQ==",
+      "canonicalSignInput": "POST\n/api/profile-a/pay\n1767225600\neyJwYXlsb2FkQ2lwaGVyIjoiRExYVEdKYTdXUmV5MzZ4RHI4TDE0ZEFHZGdYL0dURlB4bkV3cTVRS1I2az0iLCJpdiI6Ii8rN2R6THVxbVloM1psVkVNeUlSQUE9PSIsImNsaWVudElkIjoiYWMxNS1wcm9maWxlLWEifQ==",
+      "payloadPlaintext": "{\"message\":\"hello-银行\"}",
+      "expectedStatus": 200,
+      "expectedContentType": "application/json;charset=UTF-8",
+      "expectedResponseBody": "{\"code\":\"0000\",\"dataCipher\":\"ypTn4VXc/iwHqysDrCq8HMNLIsy7ZJ+yg3VLIQCOsTsJa190x8FnvFaHQUGvYtwW\",\"iv\":\"6DOPIVArJM5EwDGTn40SAQ==\",\"signature\":\"nftvOgyJQ9qLTAGQBtbDCl5AdGG+9MEdb1xDbGhozbRJ2M51N2tz+tLNrHmNxfuN9tqCqH8mUfKXeFdZV+oqqzHsugwoeNq/GONcNA9gAEW+XQm7fNhYEJbPVYjg4qqRw6MI+A7smMXMU07/kx2p8KcW94YBCy+4qXVGjlVZivVdKUnKrqJO0/VVsCP50CGBPk6L+Yt7KBmyn4VLyv4SFUBKDp68LmBAmwl1CoYMYgbgcJhcCTXrclgwk2ZsBq1cgiYDlDHFhJGY5YXD+TRfD2lBCIKDmqeYGPthJWAsuThmT04zrmIwtT2/uZHQyP1P08IUo9KLCyZlMwLYNcZe5w==\"}",
+      "expectedResponseJson": {
+        "code": "0000",
+        "dataCipher": "ypTn4VXc/iwHqysDrCq8HMNLIsy7ZJ+yg3VLIQCOsTsJa190x8FnvFaHQUGvYtwW",
+        "iv": "6DOPIVArJM5EwDGTn40SAQ==",
+        "signature": "nftvOgyJQ9qLTAGQBtbDCl5AdGG+9MEdb1xDbGhozbRJ2M51N2tz+tLNrHmNxfuN9tqCqH8mUfKXeFdZV+oqqzHsugwoeNq/GONcNA9gAEW+XQm7fNhYEJbPVYjg4qqRw6MI+A7smMXMU07/kx2p8KcW94YBCy+4qXVGjlVZivVdKUnKrqJO0/VVsCP50CGBPk6L+Yt7KBmyn4VLyv4SFUBKDp68LmBAmwl1CoYMYgbgcJhcCTXrclgwk2ZsBq1cgiYDlDHFhJGY5YXD+TRfD2lBCIKDmqeYGPthJWAsuThmT04zrmIwtT2/uZHQyP1P08IUo9KLCyZlMwLYNcZe5w=="
+      },
+      "expectedResponseCipherPlaintext": "{\"code\":\"0000\",\"echo\":\"hello-银行\"}",
+      "expectedResponseSignInput": "6DOPIVArJM5EwDGTn40SAQ==.ypTn4VXc/iwHqysDrCq8HMNLIsy7ZJ+yg3VLIQCOsTsJa190x8FnvFaHQUGvYtwW"
+    },
+    {
+      "name": "invalid-signature",
+      "method": "POST",
+      "path": "/api/profile-a/pay",
+      "headers": {
+        "Content-Type": "application/json;charset=UTF-8",
+        "X-Timestamp": "1767225600",
+        "X-Signature": "YDSmi4ZO7Gvql4Gvir1bkTjG2Px7D/eCSie5UkecZqdrxMEuGDMR4sHx11Gn+oBD4zeIbvJk380W0G0w1Zo+yYO7vCh/nBZZx416FmUIJTe7ELtnOrCoLFclGD8ydANT3afWpEhIWGXR5M83dPs/4ZlxZixqjajcjL3TLPhbG2okShSN7aj9Gi/WgoPEFfUyNgiSryvIZ7bkEI+kgRkUxVjas4ROAG56BB2BifS3K/nNvNtjbZhacgteG0y0KA0ZFnnxKYEb2F9qgcvgw20ndhGzjPdxyESQo9/iXlH9Is6Q5WvGAJo8DUu47sErOIBh5DBO3tkLGortXDZHqi9tUw=="
+      },
+      "requestBody": "{\"payloadCipher\":\"DLXTGJa7WRey36xDr8L14dAGdgX/GTFPxnEwq5QKR6k=\",\"iv\":\"/+7dzLuqmYh3ZlVEMyIRAA==\",\"clientId\":\"ac15-profile-a\"}",
+      "requestBodyBase64": "eyJwYXlsb2FkQ2lwaGVyIjoiRExYVEdKYTdXUmV5MzZ4RHI4TDE0ZEFHZGdYL0dURlB4bkV3cTVRS1I2az0iLCJpdiI6Ii8rN2R6THVxbVloM1psVkVNeUlSQUE9PSIsImNsaWVudElkIjoiYWMxNS1wcm9maWxlLWEifQ==",
+      "expectedStatus": 401,
+      "expectedContentType": "application/json;charset=UTF-8",
+      "expectedResponseBody": "{\"code\":\"A401\",\"message\":\"invalid signature\"}"
+    }
+  ],
+  "primitives": {
+    "rsaPkcs1EncryptDecrypt": {
+      "algorithm": "RSA_PKCS1_ENCRYPT",
+      "plaintext": "AC15-RSA-PKCS1-ENCRYPT",
+      "ciphertextBase64": "mcLkbwyvx7ilpCj4SaYTdey+0lyGQKHoirTnM9MlcjfSAzNXvMAAqHGZz5aMnW437aztnOBqh4oECijZ+ogaDoF+zDJ9fLWgEjv4rkuzm5hm0iG4b7WRqlBrsuxNTCAH3hcjC5bFfJ7v54T0VIjEFmj7vl5oXEyiQDKESSyRt/bDUWbpK7+PxCPVRBrfq3RuawowcMjCbTyULbGfoxacIOHhCXZgh1suYEQIRzi7tqEQfjMq9I3SBQxkqcFSa3HuvbC1wKre4WRTVLOU+29tHAo2aLIIUyqfdIhsJ6oo1k4acRW7mt4lCDynTTfYy3mDqnZGtWFqEXU8YU2VeVFQEg==",
+      "note": "PKCS#1 v1.5 encryption padding is randomized; decrypt fixture must yield plaintext, and encrypt->decrypt roundtrip must work."
+    },
+    "aes128CbcPkcs7": {
+      "keyBase64": "ABEiM0RVZneImaq7zN3u/w==",
+      "ivBase64": "/+7dzLuqmYh3ZlVEMyIRAA==",
+      "plaintext": "AC15-AES-128-CBC-PKCS7",
+      "ciphertextBase64": "EJ5+cL/SiFqmg/9dgWvxn2ZLGn976q7yYVA29FRTJ1E=",
+      "note": "PKCS#7 padding; IV must be explicitly provided."
+    }
+  }
+}

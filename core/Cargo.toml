@@ -11,9 +11,25 @@ tokio = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
-hyper-tls = { workspace = true }
-native-tls = { workspace = true }
-tokio-native-tls = { workspace = true }
+bytes = { workspace = true }
+hyper-rustls = { workspace = true }
+rustls = { workspace = true }
+url = { workspace = true }
+encoding_rs = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+aes = { workspace = true }
+cbc = { workspace = true }
+rsa = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+pkcs8 = { workspace = true }
+x509-parser = { workspace = true }
+arc-swap = { workspace = true }
+serde_yaml = { workspace = true }
 
 # 序列化
 serde = { workspace = true, features = ["derive"] }
@@ -31,7 +47,6 @@ rusqlite = { workspace = true }
 async-trait = { workspace = true }
 
 # 解压
-flate2 = { workspace = true }
 
 # 日志
 log = { workspace = true }
