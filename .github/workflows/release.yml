@@ -44,77 +44,47 @@ jobs:
 
             ### 变更内容 / Changes
 
-            **规则命名 / Rule Names**
-            - 规则支持接口命名：列表与收起态规则卡优先显示名称（收起态第二行以小字显示 URL）；右键规则列表项变成无边框输入框就地重命名（全选、回车或失焦保存、值未变不保存），右键配置页规则卡会展开并聚焦接口名称输入框
-              Rules can be named. The rule list and collapsed cards show the name first (collapsed cards keep the URL on a smaller second line). Right-click a rule in the list to rename it inline (borderless input, text selected, Enter or blur saves, unchanged values are not sent); right-click a rule card to expand it and focus the name field
-            - MCP 的 `create_rule` / `update_rule` 支持 `name`（空串或 null 清除名称）；展开态规则卡的「接口名称」与方法同一行，URL 单独一行
-              MCP `create_rule` / `update_rule` accept `name` (empty string or null clears it); in the expanded rule card the name shares a row with the method, and the URL gets its own row
+            **M1：后端联调能力 / M1: Backend Integration**
+            - 处理模式改为 `mock` / `forward` / `record` / `mock_and_record`；旧字段 `forward_and_record` 返回 `LEGACY_FIELD_REMOVED`
+              Processing modes are now `mock`, `forward`, `record`, and `mock_and_record`; the legacy `forward_and_record` field returns `LEGACY_FIELD_REMOVED`
+            - 结构化响应：状态码、响应头（保留重复、拒绝 hop-by-hop/非法头）、Content-Type、charset（UTF-8/GBK/GB18030）与 bodyEncoding（text/base64）统一为 `MockResponseSpec`，默认响应与响应变体共用；旧字段保持读写兼容
+              Structured responses: status, headers (duplicates kept, hop-by-hop/invalid rejected), Content-Type, charset (UTF-8/GBK/GB18030) and bodyEncoding (text/base64) are unified in `MockResponseSpec` for both default responses and variants; legacy fields stay read/write compatible
+            - 确定性匹配：priority + 6 档匹配顺序 + 创建时间决胜；支持 7 种方法、Header/Query 条件；禁用规则不参与匹配
+              Deterministic matching: priority, 6 match tiers, and creation-time tie-break; supports 7 methods plus Header/Query conditions; disabled rules no longer match
+            - 场景与故障注入：每服务 default + 自定义场景，激活切换立即生效并持久化；支持 status_error / timeout / connection_reset 等故障，延迟独立于故障
+              Scenarios and fault injection: a default scenario per service plus custom scenarios that switch live and persist; status_error / timeout / connection_reset faults with delay independent of faults
+            - 全部请求生成并持久化 `RequestEvent`，支持查询/计数/清空/导出/转规则；默认脱敏 Authorization/Cookie/Set-Cookie 等敏感头，raw 模式默认关闭且需确认；MCP 始终返回安全投影
+              Every request produces a persisted `RequestEvent` with query/count/clear/export/convert-to-rule; sensitive headers such as Authorization/Cookie/Set-Cookie are redacted by default; raw mode is off by default and requires confirmation; MCP always returns a safe projection
+            - 脚本能力：每请求独立 QuickJS 上下文与并发/超时隔离；新增 `request.bodyBase64`、charset 编解码与 KeyRef 加密 API（Hash/HMAC/Base64/Hex/AES/RSA/randomBytes）
+              Scripting: per-request isolated QuickJS contexts with concurrency/timeout limits; adds `request.bodyBase64`, charset codecs, and KeyRef crypto APIs (Hash/HMAC/Base64/Hex/AES/RSA/randomBytes)
+            - 银行类 Profile 与 KeyRef（PEM 私钥/公钥、证书、对称密钥、raw secret、PKCS#12）只写不回显，导出仅引用名
+              Bank-style Profiles and KeyRefs (PEM private/public key, certificate, symmetric key, raw secret, PKCS#12) are write-only and never echoed; exports reference names only
+            - Nacos 2.3.0 接入：连接鉴权/TLS、实例注册/心跳/注销/断线重试、动态 reconcile；服务发现排除 `mockproxy=true` 与自身，无实例返回 503 `NACOS_NO_UPSTREAM_INSTANCE`；生产环境硬阻断、共享默认 namespace/group 需显式确认
+              Nacos 2.3.0 integration: auth/TLS connections, instance register/heartbeat/deregister/reconnect, dynamic reconcile; discovery excludes `mockproxy=true` and self, returning 503 `NACOS_NO_UPSTREAM_INSTANCE` when no instance exists; production is hard-blocked and shared default namespace/group needs explicit confirmation
+            - 导入导出：YAML/JSON 统一 schema v1，支持 `dry_run` 预览、`prune`、secret 扫描与导出脱敏警告
+              Import/export: unified YAML/JSON schema v1 with `dry_run` preview, `prune`, secret scanning, and redaction warnings on export
+            - 新增平台无关 `ControlService` 与完整 MCP 工具集（服务、响应、场景、故障、事件、导入导出、Nacos、Profile/KeyRef、设置）；MCP 默认随应用启动并做 Host/Origin 校验
+              New platform-independent `ControlService` and full MCP tool set (services, responses, scenarios, faults, events, import/export, Nacos, Profile/KeyRef, settings); MCP starts with the app by default with Host/Origin checks
+            - 桌面端：数据目录 `--data-dir` / `MOCKPROXYRS_DATA_DIR`、启动失败结构化错误页、服务 4 态与 `boundAddr`/Nacos 状态展示、`restart_service`
+              Desktop: `--data-dir` / `MOCKPROXYRS_DATA_DIR` data directory, structured startup failure page, 4-state services with `boundAddr`/Nacos status, and `restart_service`
+            - 接入文档：`docs/guides/third-party-base-url.md`、`docs/guides/nacos-local.md`
+              Integration guides: `docs/guides/third-party-base-url.md`, `docs/guides/nacos-local.md`
 
-            **版本更新提示 / Version Update Notice**
-            - 升级后首次启动展示从哪个版本更新到哪个版本及当前版本的变更内容；内容过长时在弹窗内部滚动（暂时仅中文）
-              After upgrading, the first launch shows the previous and current version plus the current release notes; long notes scroll inside the dialog (Chinese only for now)
-            - 测试版之间升级也会提示：版本号写入应用，由 `bump-version.sh` 维护（测试版在版本文件中带 `-beta.N` 后缀）
-              Beta-to-beta upgrades are noticed too: the version is embedded in the app and maintained by `bump-version.sh` (beta builds carry a `-beta.N` suffix)
+            **Mock 并记录 / Mock and Record**
+            - 新增 `mock_and_record` 处理模式：客户端收到规则 Mock 响应，同时同步转发真实上游并把真实响应记录到事件，可查看或转为规则/响应变体
+              New `mock_and_record` mode: returns the rule Mock response while forwarding to the real upstream and recording the real response in events for viewing or converting to a rule/variant
+            - 无上游或转发失败时仍返回 Mock 响应，事件记录错误摘要；旧 `forward_and_record` 保持移除
+              When no upstream is configured or forwarding fails, the Mock response is still returned and the error is recorded on the event; the legacy `forward_and_record` field stays removed
 
-            **响应集 / Response Sets**
-            - 规则可保存多条命名响应，在 Mock 响应编辑器上方以 tab 展示，点击切换当前生效的响应；再点一次已激活的 tab 则取消激活，回到规则默认响应
-              Rules can store multiple named responses, shown as tabs above the mock editor; click to switch, click the active tab again to fall back to the rule's default response
-            - **每条响应（含规则默认响应）可以是 JSON 或 JS 脚本**：编辑器右上角切换，脚本可按请求动态生成状态码 / 响应头 / 响应体。切换类型会清空当前内容（非空时先确认）
-              Every response, including the rule's default, can be JSON or a JS script — switch at the top-right of the editor; scripts build status / headers / body from the request. Switching kind replaces the content (with a confirm when non-empty)
-            - tab 尾部「+」新增响应并自动激活；右键 tab 可重命名或删除；删除激活项后回到规则默认响应
-              "+" appends a new response and activates it; right-click a tab to rename or delete; deleting the active one falls back to the rule's default response
-            - 网络监控的「应用」按钮写入实际生效的那条响应，并保留规则的延迟等其它设置
-              The network monitor "apply" action writes to the effective response and preserves the rule's other settings
+            **服务编辑弹窗简化 / Simpler Service Edit Dialog**
+            - 编辑服务默认只展示服务名称、监听地址、目标地址；服务 Key、Nacos、Profile、网络、Nacos 注册与脱敏收进「高级设置」
+              The service edit dialog now shows only name, listen address, and target by default; service key, Nacos, Profile, network, Nacos registration, and redaction live under Advanced Settings
+            - 高级设置默认收起，已有高级配置时自动展开并显示摘要 chip；保存校验命中隐藏字段时自动展开并提示
+              Advanced Settings starts collapsed, expands automatically when advanced options are configured, and shows summary chips; validation failures on hidden fields expand the section and point to the field
 
-            **多页面 / 多入口同步 / Live Sync**
-            - 通过 MCP 或其它窗口对规则、响应集的修改会实时同步到当前页面；正在编辑、尚未保存的规则不会被覆盖
-              Edits made through MCP or another window appear live; rules with unsaved local edits are left alone
-            - 保存规则只发送改动的字段，不再整条覆盖——修复了页面持有旧快照时保存规则会把 MCP 新加的响应变体冲掉的问题
-              Saving a rule now sends only the changed fields instead of overwriting the whole row; this fixes variants added via MCP being wiped when a page saved from a stale snapshot
-
-            **MCP 服务器 / MCP Server**
-            - 内置 MCP（Model Context Protocol）服务器，AI 客户端可查询服务、对规则与响应集增删改查，变更对运行中的代理服务即时生效
-              Built-in MCP server: AI clients can list services and manage rules & response sets; changes apply to running proxies immediately
-            - 侧边栏底部新增「MCP」入口：启停服务器、设置端口（默认 27120）、随应用自动启动、一键复制 HTTP / stdio 客户端配置，以及一段可直接发给 Agent 的接入指令
-              New "MCP" entry in the sidebar: start/stop, port (default 27120), auto-start with the app, copy HTTP / stdio client config, or copy a ready-to-send prompt that lets an AI agent install it itself
-            - 服务端 instructions 补全了脚本 API（request 字段、return 形态、限制）、响应约定（Content-Type 固定、不校验 JSON）与 URL 匹配语义（精确相等非前缀、正则不锚定、未启用规则仍参与匹配）
-              Server instructions now document the script API (request fields, return shapes, limits), response conventions (fixed Content-Type, no JSON validation) and URL matching (exact, not prefix; regex unanchored; disabled rules still match)
-            - 工具契约调整：`update_rule` 不再接受 `selected_variant_id`；变体工具的 `mock_response` 改为 `content` 并新增 `kind`；`select_response_variant` 的 `variant_id` 可为 null；新增 `rename_response_variant` / `update_response_variant`
-              Tool contract changes: `update_rule` no longer takes `selected_variant_id`; variant tools use `content` + `kind` instead of `mock_response`; `select_response_variant` accepts null; new `rename_response_variant` / `update_response_variant`
-            - 新增 stdio 桥接程序 `mockproxyrs-mcp`（需自行 `cargo build -p mockproxyrs-mcp`），供只支持子进程方式的客户端使用
-              New stdio bridge `mockproxyrs-mcp` (build with `cargo build -p mockproxyrs-mcp`) for clients that only support subprocess servers
-
-            **规则列表 / Rule List**
-            - 规则 URL 超长时改为开头省略，完整展示尾部；展开规则时 URL 输入框也定位到尾部
-              Overlong rule URLs now ellipsize at the start, keeping the tail visible; expanding a rule scrolls its URL input to the end
-            - 收起态规则右侧新增删除图标，无需展开即可删除
-              Collapsed rules have a delete icon on the right, so they can be removed without expanding
-            - 修复新建规则输入 URL 后列表出现重复条目的问题（规则变更回显被误认为另一端新建）
-              Fixed a duplicate card appearing right after a new rule's URL was entered (the rule-change echo was mistaken for a rule created elsewhere)
-            - 修复窗口较宽时收起态规则的 URL 被推向右侧、左侧留出大段空白的问题
-              Fixed a wide collapsed rule pushing its URL to the right with a large gap on the left
-            - 修复短 URL 在收起态仍显示省略号、并与 URL 开头重叠的问题（截断状态按每个展示位置独立判断，布局稳定后再测量）
-              Fixed a short URL still showing an ellipsis overlapping its start in the collapsed row (truncation is now judged per location after layout settles)
-            - 修复未截断的规则名称/URL 仍显示省略号、并压在文字开头的问题
-              Fixed the ellipsis being shown (over the first characters) even when the rule name/URL was not truncated
-            - 展开态规则点击头部空白处即可收起，不必点中箭头；开关与删除按钮不受影响
-              Clicking anywhere on an expanded rule's header collapses it, not only the chevron; switches and delete keep acting on themselves
-
-            **服务 / Services**
-            - 服务列表的闪电图标区分运行状态：运行中实心、未启动空心，并在启动 / 停止后即时更新（其它入口的启停同样同步）
-              The sidebar bolt icon now reflects running state (filled when running, outlined when stopped) and updates immediately after start/stop, including changes made elsewhere
-            - 服务配置的目标地址输入框默认展示尾部，聚焦时也定位到尾部
-              The target URL field shows its tail by default and on focus
-
-            **响应编辑器 / Response Editor**
-            - 弹窗内新增「保存」按钮，并支持 Ctrl/⌘+S 保存，无需关闭弹窗即可持久化
-              New 保存 button and Ctrl/⌘+S in the dialog to persist without closing it
-            - 修复 JSON 模式下「格式化」按钮文字丢失的问题
-              Fixed the 格式化 button label going blank in JSON mode
-
-            **代理 / Proxy**
-            - 开启 Mock 且转发录制的规则，上游转发失败时改为返回 Mock 响应，不再返回 500 错误；未开启 Mock 的透传不受影响
-              Rules with mock + forward-and-record now return the mock response when the upstream forward fails instead of a 500 error; plain passthrough without mock is unchanged
+            **合并自 v0.5.0-beta.1 / From v0.5.0-beta.1**
+            - 同时包含单实例运行、规则分组与冲突校验等 v0.5.0-beta.1 功能
+              Also includes v0.5.0-beta.1 features: single-instance app, rule groups, and conflict checks
           NOTES
           } > release-notes.md
 

@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.0-beta.2] - 2026-12-29
+
 ### 新增规则模式 `mock_and_record`（返回 Mock + 转发记录真实响应）
 - 处理模式新增第 4 种 `mock_and_record`（界面「Mock 并记录」）：客户端仍收到规则 Mock 响应（静态或脚本），同时同步转发真实上游并把真实响应记录到事件（可查看、可转为规则/响应变体）
 - 无上游或上游转发失败时客户端仍返回 Mock 响应；事件记录 `NO_ROUTE` / `UPSTREAM_*` 错误摘要。事件标记 `mode=mock_and_record`、`isMock=true`、`forwarded=true`、`isRecording=true`，`response_*` 为已采集的真实上游响应（供查看/转规则），`response_source=upstream|error`
